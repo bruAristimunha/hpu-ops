@@ -147,7 +147,7 @@ from ._strict import CPUExecutionError, strict  # noqa: F401
 from ._strict import check as strict_check, format_report as strict_format_report  # noqa: F401
 from ._strict import report as strict_report, reset as strict_reset  # noqa: F401
 
-__all__ = ["enable", "materialize", "segmented", "compile", "compile_children", "inference", "fuse",
+__all__ = ["enable", "materialize", "segmented", "compile", "compile_children", "compile_recurrent", "inference", "fuse",
            "strict", "CPUExecutionError", "strict_check", "strict_report", "strict_reset",
            "strict_format_report"]
 
@@ -257,6 +257,7 @@ def _enable():
             undo = chain([undo, habana_patch.patch_seanet_backward()])
             undo = chain([undo, habana_patch.patch_channel_glu_decomposition()])
             undo = chain([undo, habana_patch.patch_float64_tangents()])
+            undo = chain([undo, habana_patch.patch_bf16_tanh_gelu()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
             elif vendor_fused_attention:
@@ -439,6 +440,21 @@ def compile_children(model, example_input=None, device="hpu", depth=1, match=Non
 
     walk(model, 1)
     return model
+
+
+def compile_recurrent(model):
+    """Compile dense float32 recurrent steps in place on eager Gaudi and return the model.
+
+    A one-layer GRU with one input feature runs in blocks of eight timesteps. A two-layer LSTM
+    runs both layers of a single timestep together. Both forms use biases, one direction and
+    zero dropout. The model can be passed to torch.compile after this call.
+    """
+    enable()
+    if not _STATE.get("undo") or _lazy():
+        return model
+    from .recurrent import compile_modules
+
+    return compile_modules(model)
 
 
 def inference(model, example_input, device="hpu"):

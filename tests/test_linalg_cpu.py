@@ -731,6 +731,24 @@ def test_eigh_float32_converges():
     assert ((w - want).abs().amax(-1) < 1e-4 * S.flatten(-2).norm(dim=-1)).all()
 
 
+@pytest.mark.parametrize("double_single", [False, True])
+@pytest.mark.parametrize("vectors", [False, True])
+def test_eigh_card_outputs_match_aten_layout_in_eager_and_fake_mode(monkeypatch, double_single, vectors):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1" if double_single else "0")
+    dtype = torch.float64 if double_single else torch.float32
+    a = spd(2, 1, n=5, dtype=dtype).mT
+    expected = torch.ops.aten._linalg_eigh.default(a, "U", vectors)
+    actual = jacobi.eigh_card(a, "U", vectors)
+    with FakeTensorMode() as mode:
+        abstract = jacobi.eigh_card(mode.from_tensor(a), "U", vectors)
+    for result in (actual, abstract):
+        for got, want in zip(result, expected):
+            assert got.shape == want.shape
+            assert got.stride() == want.stride()
+
+
 def test_eigh_grad_matches_torch():
     torch.manual_seed(0)
     S = spd(3, n=8) / 8  # distinct eigenvalues

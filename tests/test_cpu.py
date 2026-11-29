@@ -917,6 +917,141 @@ def test_mm_reduced_matches_aten_and_declines():
     assert composite._mm_takes(a.detach(), b.detach())
 
 
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("op,shapes", [
+    (torch.mm, [(2, 3, 4), (2, 4, 5)]),
+    (torch.bmm, [(2, 3), (3, 4)]),
+    (torch.bmm, [(1, 2, 3), (4, 3, 5)]),
+    (torch.addmm, [(4, 2, 5), (2, 3), (3, 5)]),
+    (torch.baddbmm, [(4, 2, 5), (1, 2, 3), (4, 3, 5)]),
+])
+def test_reduced_matrix_ops_reject_invalid_shapes(op, shapes, inference):
+    args = [torch.ones(shape, dtype=torch.bfloat16) for shape in shapes]
+    with torch.inference_mode(inference):
+        with pytest.raises(RuntimeError):
+            op(*args)
+        with cpu_as_hpu(composite.install_mm), cpu_as_hpu(composite.install_addmm):
+            with pytest.raises(RuntimeError):
+                op(*args)
+
+
+def test_addmm_zero_alpha_preserves_native_nonfinite_handling():
+    left = torch.ones(2, 3, dtype=torch.bfloat16)
+    left[0, 0] = torch.inf
+    right = torch.ones(3, 4, dtype=left.dtype)
+    bias = torch.ones(4, dtype=left.dtype)
+    expected = torch.addmm(bias, left, right, alpha=0)
+    with cpu_as_hpu(composite.install_addmm) as calls:
+        actual = torch.addmm(bias, left, right, alpha=0)
+        assert calls["addmm"] == 0
+    torch.testing.assert_close(actual, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("op", [torch.addmm, torch.baddbmm])
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("beta", [1.0, -(2.0**-150)])
+def test_addmm_nonzero_alpha_rounded_to_zero(op, inference, beta):
+    # Reduced ATen still evaluates the matrix product when a nonzero Python scalar
+    # rounds to zero in float32. A nonfinite product therefore propagates NaN.
+    dtype = torch.bfloat16
+    left = torch.tensor([[1.0], [float("inf")]], dtype=dtype)
+    right = torch.tensor([[1.0, float("inf")]], dtype=dtype)
+    bias = torch.tensor([[1.0, 3.0], [float("nan"), 4.0]], dtype=dtype)
+    if op is torch.baddbmm:
+        bias, left, right = (v.unsqueeze(0) for v in (bias, left, right))
+    with torch.inference_mode(inference):
+        expected = op(bias, left, right, alpha=2.0**-150, beta=beta)
+        with cpu_as_hpu(composite.install_addmm):
+            actual = op(bias, left, right, alpha=2.0**-150, beta=beta)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("op", [torch.addmm, torch.baddbmm])
+def test_addmm_tiny_alpha_bias_gradient(op):
+    left = torch.ones(2, 2, dtype=torch.bfloat16)
+    grad = torch.tensor([[float("inf"), -float("inf")], [1.0, float("nan")]], dtype=left.dtype)
+    if op is torch.baddbmm:
+        left, grad = left.unsqueeze(0), grad.unsqueeze(0)
+    bias = torch.ones_like(left, requires_grad=True)
+    expected = torch.autograd.grad(op(bias, left, left, alpha=2.0**-150), bias, grad)[0]
+    with cpu_as_hpu(composite.install_mm), cpu_as_hpu(composite.install_addmm):
+        actual = torch.autograd.grad(op(bias, left, left, alpha=2.0**-150), bias, grad)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("op", [torch.addmm, torch.baddbmm])
+@pytest.mark.parametrize("alpha", [1.0, 2.0**-150])
+@pytest.mark.parametrize("inference", [False, True])
+def test_reduced_addmm_scales_nonfinite_bias_for_empty_contraction(op, alpha, inference):
+    bias = torch.tensor([[float("nan"), 1.0], [float("inf"), -float("inf")]], dtype=torch.bfloat16)
+    left = bias.new_empty(2, 0)
+    right = bias.new_empty(0, 2)
+    if op is torch.baddbmm:
+        bias, left, right = (t.unsqueeze(0) for t in (bias, left, right))
+    with torch.inference_mode(inference):
+        expected = op(bias, left, right, alpha=alpha, beta=2.0**-150)
+        with cpu_as_hpu(composite.install_mm), cpu_as_hpu(composite.install_addmm):
+            actual = op(bias, left, right, alpha=alpha, beta=2.0**-150)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+def test_mm_checks_inner_dimensions_before_allocating_output():
+    # The zero-element inputs need no storage. The invalid product's output size would overflow.
+    left = torch.empty(2**62, 0)
+    right = torch.empty(2, 4)
+    with cpu_as_hpu(composite.install_mm), torch.inference_mode():
+        with pytest.raises(RuntimeError, match="shapes cannot be multiplied"):
+            torch.mm(left, right)
+
+
+@pytest.mark.parametrize("op,shape", [(torch.addmm, (3, 4)), (torch.baddbmm, (2, 3, 4))])
+def test_full_precision_addmm_only_computes_the_requested_product(op, shape):
+    left = torch.randn(shape)
+    right = torch.randn(*shape[:-2], 4, 5)
+    bias = torch.randn(5)
+    expected = op(bias, left, right)
+    with cpu_as_hpu(composite.install_addmm), torch.inference_mode():
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            actual = op(bias, left, right)
+    torch.testing.assert_close(actual, expected)
+    assert "aten::matmul" not in {event.key for event in profile.key_averages()}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_baddbmm_full_bias_inference_copies(dtype):
+    op = torch.ops.aten.baddbmm
+    bias, left, right = (torch.randn(*shape) for shape in ((2, 3, 5), (2, 3, 4), (2, 4, 5)))
+    kwargs = dict(beta=-4.775, alpha=2.0315)
+
+    def profile(fn):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            value = fn()
+        return value, sum(e.count for e in prof.key_averages() if e.key == "aten::copy_")
+
+    with torch.inference_mode():
+        bias, left, right = (t.to(dtype) for t in (bias, left, right))
+        out = torch.empty_like(bias, dtype=torch.float32)
+        expected, copies = profile(lambda: op.out(bias.float(), left.float(), right.float(), out=out, **kwargs).to(dtype))
+        with cpu_as_hpu(composite.install_addmm) as calls:
+            actual, actual_copies = profile(lambda: torch.baddbmm(bias, left, right, **kwargs))
+            assert calls["addmm"] == int(dtype != torch.float32)
+    torch.testing.assert_close(actual, expected)
+    assert actual_copies == copies
+
+
+def test_baddbmm_inference_noncontiguous_and_broadcast_bias():
+    bias, left, right = (torch.randn(*shape).mT for shape in ((2, 5, 3), (2, 4, 3), (2, 5, 4)))
+    with torch.inference_mode():
+        for b in (bias, bias[0, 0], bias[:1, :, :1]):
+            expected = torch.baddbmm(b, left, right)
+            with cpu_as_hpu(composite.install_addmm):
+                actual = torch.baddbmm(b, left, right)
+            torch.testing.assert_close(actual, expected)
+            assert actual.stride() == expected.stride()
+        with cpu_as_hpu(composite.install_addmm), pytest.raises(RuntimeError):
+            torch.baddbmm(bias, left, right[:1])
+
+
 def test_bf16_ns5_five_steps_match_aten():
     """#114 reproducer shape: five Newton-Schulz iterations in bf16 stay on ATen's result
     (stand-in tolerance is trajectory noise: bf16 rounding flips with summation order;
