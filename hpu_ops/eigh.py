@@ -18,9 +18,9 @@ import os
 import torch
 import torch.nn.functional as F
 
-from . import ds_eigh, tpc
+from . import ds_eigh, tpc, wide
 from .extrema import internal_sort
-from .linalg import _function, _transformed, _warn_float64_cpu, register_paired
+from .linalg import _function, _tracing, _transformed, _warn_float64_cpu, register_paired
 
 aten = torch.ops.aten
 JACOBI_SWEEPS = 10
@@ -173,7 +173,8 @@ class Eigh(torch.autograd.Function):
             V = V if compute_v else A.new_empty(0)
         else:
             w, V = eigh(A, upper)
-        return w, (V if compute_v else A.new_empty(0))
+        # ATen stores eigenvectors column-major. AOT saves them using the layout declared by the fake kernel.
+        return w, (V.mT.contiguous().view(A.mT.shape).mT if compute_v else A.new_empty(0))
 
     @staticmethod
     def forward(ctx, A, UPLO, compute_v):
@@ -216,7 +217,7 @@ try:
     @eigh_card.register_fake
     def _eigh_card_fake(A, UPLO, compute_v):
         w = A.new_empty(A.shape[:-1])
-        V = A.new_empty(A.shape) if compute_v else A.new_empty(0)
+        V = A.new_empty(A.mT.shape).mT if compute_v else A.new_empty(0)
         return w, V
 
     def _eigh_card_setup(ctx, inputs, output):
@@ -230,6 +231,9 @@ try:
         w, V = ctx.saved_tensors
         if gw is None and gV is None:
             return None, None, None
+        if V.device.type == "hpu" and V.dtype == torch.float64 and not tpc.lazy_mode() and not _tracing(V):
+            # These may be user-supplied views. Under AOT the real offsets arrive at backward execution.
+            gw, gV = wide.readable_offset_view(gw), wide.readable_offset_view(gV)
         if V.device.type == "hpu" and V.shape[-1] > tpc.EIGH_MAXN:
             tpc._flush()
         if gV is None:
@@ -307,11 +311,10 @@ def _card_compute(A, UPLO, compute_v):
     S = torch.triu(stored) + torch.triu(stored, 1).mT if upper else torch.tril(stored) + torch.tril(stored, -1).mT
     w, V = ds_eigh.ds_refine_vectors(S, w, V)
     w, order = internal_sort(w, -1)
-    V = V.gather(-1, order.unsqueeze(-2).expand_as(V)).to(A.dtype) if compute_v else A.new_empty(0)
+    rows = V.mT.gather(-2, order.unsqueeze(-1).expand_as(V.mT)).to(A.dtype) if compute_v else A.new_empty(0)
     if len(shape) > 3:
         w = w.reshape(shape[:-1])
-        V = V.reshape(shape) if compute_v else V
-    return w.to(A.dtype), V
+    return w.to(A.dtype), rows.view(shape).mT if compute_v else rows
 
 
 def install_eigh(device_type):

@@ -146,6 +146,55 @@ def test_cholesky_compiled_batch_equals_dim_matches_torch():
     assert "aten.unsqueeze.default" in ops(nodes), ops(nodes)  # the rank guard is in the graph
 
 
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_traced_cholesky_jvp_without_reverse_grad(upper):
+    a = spd(n=5, dtype=torch.float64)
+    h = torch.randn_like(a)
+    tangent = h + h.mT
+    with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+        x = torch.autograd.forward_ad.make_dual(a, tangent)
+        want = torch.autograd.forward_ad.unpack_dual(torch.linalg.cholesky(x, upper=upper))
+        got = torch.autograd.forward_ad.unpack_dual(linalg._TracedCholesky.apply(
+            torch.ops.aten.linalg_cholesky.default, x, upper))
+    torch.testing.assert_close(got.primal, want.primal)
+    torch.testing.assert_close(got.tangent, want.tangent)
+
+
+@pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)])
+@pytest.mark.parametrize("upper", [False, True])
+def test_compiled_cholesky_for_detached_running_statistics(monkeypatch, shape, upper):
+    # Emulate the Gaudi trace decision on CPU. Catch the invalid redispatch before
+    # the 1.21.4 HPU dispatcher can re-enter the same Python Autograd kernel.
+    decline = linalg._decline_traced
+    monkeypatch.setattr(linalg, "_decline_traced", lambda device, takes: decline("hpu", takes))
+    fallback = linalg._autograd_fallback
+
+    def checked_fallback(op, args, kwargs):
+        if op is torch.ops.aten.linalg_cholesky.default and linalg._tracing(args[0]):
+            raise AssertionError("traced Cholesky called the replaced Autograd kernel")
+        return fallback(op, args, kwargs)
+
+    monkeypatch.setattr(linalg, "_autograd_fallback", checked_fallback)
+
+    def update(a):
+        with torch.no_grad():
+            running = torch.linalg.cholesky(a.detach(), upper=upper)
+        return torch.linalg.cholesky(a, upper=upper) + running
+
+    x = spd(*shape[:-2], n=shape[-1], dtype=torch.float32).requires_grad_()
+    weights = torch.randn_like(x)
+    expected = update(x)
+    gradient = torch.autograd.grad(expected, x, weights)[0]
+    nodes = []
+    with cpu_as_hpu(linalg.install_cholesky):
+        output = compiled(update, nodes)(x)
+        actual = torch.autograd.grad(output, x, weights)[0]
+    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(actual, gradient)
+    assert nodes
+
+
 def test_cholesky_unaffected_shapes_match_torch():
     # the wrapper takes every call its gate accepts (its Autograd fallback would loop on
     # this op); forward is ATen's .out and the backward the explicit formula, so
@@ -641,6 +690,24 @@ def test_eigh_float32_converges():
     assert (off / S.flatten(-2).norm(dim=-1) < 1e-5).all()
     want = torch.linalg.eigvalsh(S)
     assert ((w - want).abs().amax(-1) < 1e-4 * S.flatten(-2).norm(dim=-1)).all()
+
+
+@pytest.mark.parametrize("double_single", [False, True])
+@pytest.mark.parametrize("vectors", [False, True])
+def test_eigh_card_outputs_match_aten_layout_in_eager_and_fake_mode(monkeypatch, double_single, vectors):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1" if double_single else "0")
+    dtype = torch.float64 if double_single else torch.float32
+    a = spd(2, 1, n=5, dtype=dtype).mT
+    expected = torch.ops.aten._linalg_eigh.default(a, "U", vectors)
+    actual = jacobi.eigh_card(a, "U", vectors)
+    with FakeTensorMode() as mode:
+        abstract = jacobi.eigh_card(mode.from_tensor(a), "U", vectors)
+    for result in (actual, abstract):
+        for got, want in zip(result, expected):
+            assert got.shape == want.shape
+            assert got.stride() == want.stride()
 
 
 def test_eigh_grad_matches_torch():

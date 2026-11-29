@@ -275,6 +275,60 @@ def test_channel_glu_decomposition_scope_and_ownership():
     assert table[op] is foreign
 
 
+def test_compiled_float64_tangents_use_the_runtime_storage_offset():
+    from types import SimpleNamespace
+
+    observed = []
+
+    def compile_inner(gm, examples, is_training, is_backward):
+        names = [n.name for n in gm.graph.nodes if n.op == "placeholder"]
+
+        def run(*args):
+            if is_backward:
+                observed.append({(name.startswith("tangents_"), t.dtype): t.storage_offset()
+                                 for name, t in zip(names, args) if isinstance(t, torch.Tensor)})
+            return gm(*args)
+
+        return make_boxed_func(run)
+
+    compilers = SimpleNamespace(hpu_compiler_inner=compile_inner)
+    undo = habana_patch.patch_float64_tangents(compilers, device_type="cpu")
+    installed = compilers.hpu_compiler_inner
+    second_undo = habana_patch.patch_float64_tangents(compilers, device_type="cpu")
+    second_undo()
+    assert compilers.hpu_compiler_inner is installed
+    try:
+        backend = aot_autograd(fw_compiler=lambda gm, inputs: installed(gm, inputs, True, False),
+                               bw_compiler=lambda gm, inputs: installed(gm, inputs, True, True))
+        torch._dynamo.reset()
+        squared = torch.compile(lambda x, y: (x.square(), y.square()), backend=backend)
+        d = torch.arange(30, dtype=torch.float64).reshape(10, 3)
+        s = d.float()
+        x, y = (base[2:4].detach().requires_grad_() for base in (d, s))
+        w, v = squared(x, y)
+        for offset in (0, 1, 4):
+            gd, gs = d[offset:offset + 2], s[offset:offset + 2]
+            grads = torch.autograd.grad((w, v), (x, y), (gd, gs), retain_graph=True)
+            torch.testing.assert_close(grads, (2 * x * gd, 2 * y * gs))
+            assert observed[-1][True, torch.float64] == 0
+            assert observed[-1][True, torch.float32] == gs.storage_offset()
+            assert observed[-1][False, torch.float64] == x.storage_offset()
+
+        # One gradient both passes through a view and feeds arithmetic for another input.
+        mixed = torch.compile(lambda a, b: a.reshape(3, 2) + b.square(), backend=backend)
+        a, b = d[:2].detach().requires_grad_(), d[:2].reshape(3, 2).detach().requires_grad_()
+        loss = mixed(a, b)
+        for i in (0, 3, 7):
+            upstream = d.flatten()[i:i + 6].reshape(3, 2)
+            ga, gb = torch.autograd.grad(loss, (a, b), upstream, retain_graph=True)
+            torch.testing.assert_close((ga, gb), (upstream.reshape_as(a), 2 * b * upstream))
+            assert torch._C._is_alias_of(ga, upstream) and ga.storage_offset() == i
+    finally:
+        undo()
+        undo()
+    assert compilers.hpu_compiler_inner is compile_inner
+
+
 def test_compiled_bf16_tanh_gelu_uses_float32_for_output_and_gradient(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-3")
     monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
