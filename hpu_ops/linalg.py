@@ -960,8 +960,13 @@ def install_cholesky(device_type):
 
 def _cholesky_ex_compute(A: torch.Tensor, upper: bool, check_errors: bool) -> tuple[torch.Tensor, torch.Tensor]:
     """A factor and LAPACK status, kept together as one node through AOT Autograd."""
-    if A.device.type == "hpu":
+    if A.device.type == "hpu" and A.size(-1) <= tpc.MAXN and tpc.ready():
         factor, info = tpc.cholesky_ex(A, upper)
+    elif A.device.type == "hpu":
+        factor, info = _on_cpu(aten.linalg_cholesky_ex.default, (A,), dict(upper=upper, check_errors=False))
+        # Lazy HPU transfers return contiguous storage. Keep LAPACK's output
+        # layout, including when AOT Autograd captured this host route.
+        factor = factor.mT.contiguous().mT
     else:
         # The distinct out= overload reaches LAPACK on the CPU stand-in.
         factor, info = aten.linalg_cholesky_ex.L(A, upper=upper, L=A.new_empty(0),
@@ -1006,8 +1011,7 @@ def install_cholesky_ex(device_type):
 
     def supported(A):
         return (A.dtype == torch.float32 and A.dim() >= 2 and A.shape[-2] == A.shape[-1]
-                and 0 < A.shape[-1] <= tpc.MAXN and A.numel() > 0
-                and (device_type != "hpu" or tpc.ready()))
+                and A.numel() > 0)
 
     def autograd(A, *, upper=False, check_errors=False):
         if supported(A) and not _transformed(A):
