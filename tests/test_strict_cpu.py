@@ -457,7 +457,7 @@ def test_exit_removes_the_watch_not_a_mode_entered_in_the_block():
 def test_exit_keeps_an_unreferenced_mode_alive():
     """Round 3, N2: the stack's reference is the only one to a mode entered with ``Mode().__enter__()``; taking the
     watch out from under it must not free it (a use-after-free crashed the process)."""
-    from torch.utils._python_dispatch import TorchDispatchMode, _pop_mode
+    from torch.utils._python_dispatch import TorchDispatchMode, is_in_torch_dispatch_mode
 
     class Other(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -465,11 +465,13 @@ def test_exit_keeps_an_unreferenced_mode_alive():
 
     with hpu_ops.strict("report", watch_cpu_ops=False):
         Other().__enter__()
-    stack = _get_current_dispatch_mode_stack()
-    assert [type(m).__name__ for m in stack] == ["Other"]
-    torch.randn(3) + 1  # dispatches through it
-    _pop_mode()
-    del stack
+    other, = _get_current_dispatch_mode_stack()
+    try:
+        assert isinstance(other, Other)
+        torch.randn(3) + 1  # dispatches through it
+    finally:
+        other.__exit__(None, None, None)  # also restores the dispatch flags Dynamo reads
+    assert not is_in_torch_dispatch_mode(include_infra_modes=False)
 
 
 def test_the_watch_carries_the_innermost_settings():

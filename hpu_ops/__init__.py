@@ -134,6 +134,7 @@ undefined symbol in the recipe compiler, ``torch.ops.hpu.weight_permutation`` mi
 Masked attention needs a Habana setting that is read when its library loads, so it must be exported before Python
 starts. The setting is per bridge version, listed in the README; ``enable()`` warns when it did not take effect.
 """
+import functools
 import os
 import warnings
 
@@ -251,6 +252,7 @@ def _enable():
             # #121: Habana's compiled unfold/diagonal decompositions emit as_strided on dense
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
+            undo = chain([undo, habana_patch.patch_seanet_backward()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
         except Exception:
@@ -290,14 +292,14 @@ def materialize(model, example_input):
     ``model.to("hpu")`` then keeps the allocated shapes. A model without lazy parameters is
     returned unchanged (no forward runs). Raises ``RuntimeError`` naming the parameters a
     forward did not reach."""
-    uninit = [name for name, p in model.named_parameters()
+    uninit = [p for p in model.parameters()
               if isinstance(p, torch.nn.parameter.UninitializedParameter)]
     off_cpu = [name for name, p in model.named_parameters()
                if isinstance(p, torch.nn.parameter.UninitializedParameter) and p.device.type != "cpu"]
     if off_cpu:
         raise RuntimeError(f"hpu_ops.materialize: {off_cpu} are uninitialized off the CPU; "
                            "materialize before moving the model")
-    uninit += [f"{name} (buffer)" for name, b in model.named_buffers()
+    uninit += [b for b in model.buffers()
                if isinstance(b, torch.nn.parameter.UninitializedBuffer)]
     shells = [name for module in model.modules()
               if isinstance(module, torch.nn.modules.lazy.LazyModuleMixin)
@@ -311,7 +313,9 @@ def materialize(model, example_input):
     modes = [(module, module.training) for module in model.modules()]
     model.eval()
     try:
-        with torch.no_grad():
+        # Lazy tensors created in inference mode require that mode for their in-place initialization.
+        inference = torch.is_inference_mode_enabled() or any(t.as_subclass(torch.Tensor).is_inference() for t in uninit)
+        with torch.inference_mode(inference), torch.no_grad():
             model(example_input)
     finally:
         for module, training in modes:
@@ -370,7 +374,7 @@ def compile(model, example_input, device="hpu", dynamic=False):
     ``torch.compile(backend="hpu_backend", dynamic=False)``. Static compile is the fastest
     measured mode for EEGNet (6.28 vs eager 10.94 ms/step), Deep4Net (8.52 vs 15.83), ATCNet
     (53.95 vs 114.02) and EpiNT (37.42 vs 61.81); it is not universal — GCNsNet and VEMG2Pose
-    run fastest lazy, and BrainTokenizer/BBL only segmented lazy (COMPATIBILITY.md)."""
+    run fastest lazy, and BBL completes with segmented lazy (COMPATIBILITY.md)."""
     enable()
     params = list(model.parameters())
     if any(isinstance(p, torch.nn.parameter.UninitializedParameter) and p.device.type != "cpu"
@@ -380,12 +384,17 @@ def compile(model, example_input, device="hpu", dynamic=False):
     if not params or any(p.device.type == "cpu" for p in params):
         materialize(model, example_input)
     model = model.to(device)
-    if dynamic:
-        warnings.warn("hpu_ops.compile: dynamic=True hits Habana's recipe bug with dynamic "
-                      "shapes (KeyError: 'output_strides', #63); dynamic=False is the "
-                      "supported path", stacklevel=2)
+    backend = "hpu_backend"
+    if dynamic is not False:
+        from . import habana_patch
+
+        backend = habana_patch.dynamic_compile_backend()
+        if dynamic and backend != "hpu_backend":
+            warnings.warn("hpu_ops.compile: some training graphs on Habana bridge 1.21.4 "
+                          "have failed during backward after a batch-size change (#42). "
+                          "Use dynamic=False if training these graphs.", stacklevel=2)
     torch._dynamo.reset()  # global: other compiled models in the process recompile on next call
-    return torch.compile(model, backend="hpu_backend", dynamic=dynamic)
+    return torch.compile(model, backend=backend, dynamic=dynamic)
 
 
 def compile_children(model, example_input=None, device="hpu", depth=1, match=None):
@@ -398,7 +407,8 @@ def compile_children(model, example_input=None, device="hpu", depth=1, match=Non
     sit inside one child (a residual block's two convolution branches fan into one backward
     the recipe rejects; each branch alone compiles). No ``torch._dynamo.reset()`` between
     modules. Pair with ``materialize`` semantics as in ``compile`` when ``example_input`` is
-    given. Returns the model, with those modules replaced by their compiled forms."""
+    given. Selected children compile in place, preserving iteration, parameter names and
+    shared references. For a container without a forward, compile its members."""
     enable()
     if example_input is not None:
         params = list(model.parameters())
@@ -407,11 +417,16 @@ def compile_children(model, example_input=None, device="hpu", depth=1, match=Non
     model = model.to(device)
 
     def walk(module, level, prefix=""):
-        for name, child in list(module.named_children()):
+        for name, child in module.named_children():
             qualified = f"{prefix}{name}"
             if level == depth and (match is None or match in qualified):
-                setattr(module, name, torch.compile(child, backend="hpu_backend", dynamic=False))
-            else:
+                if getattr(child.forward, "__func__", None) is torch.nn.Module.forward:
+                    walk(child, level, qualified + ".")
+                else:
+                    # PyTorch 2.6 skips stock nn layers when compiling _call_impl directly.
+                    call = functools.partial(child._call_impl)
+                    child._compiled_call_impl = torch.compile(call, backend="hpu_backend", dynamic=False)
+            elif level < depth:
                 walk(child, level + 1, qualified + ".")
 
     walk(model, 1)
@@ -422,61 +437,71 @@ def inference(model, example_input, device="hpu"):
     """Compiled inference that runs: ``compile`` the frozen eval model and call it under
     ``torch.no_grad()``. Habana's recipe compiler rejects ``inference_mode`` graphs
     (``synStatus 26``, EpiNT) while the same graph compiles under ``no_grad``; for a frozen
-    eval model the two are semantically identical, and outputs are ordinary tensors.
+    eval model this keeps newly computed outputs as ordinary tensors.
     Returns a callable wrapping the compiled model."""
-    model = model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-    compiled_model = compile(model, example_input, device=device, dynamic=False)
+    # Materialization and the device transfer must also create ordinary, mutable tensors.
+    with torch.inference_mode(False), torch.no_grad():
+        model = model.eval()
+        for p in model.parameters():
+            p.requires_grad = False  # LazyLinear supports setting the flag before its first forward.
+        compiled_model = compile(model, example_input, device=device, dynamic=False)
+        model.requires_grad_(False)  # A lazy module can register new parameters during its first forward.
 
     def run(*args, **kwargs):
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             return compiled_model(*args, **kwargs)
 
     return run
 
 
-_CONVS = (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)
-_BATCHNORMS = (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d)
+_BATCHNORM_FOR_CONV = {torch.nn.Conv1d: torch.nn.BatchNorm1d, torch.nn.Conv2d: torch.nn.BatchNorm2d,
+                       torch.nn.Conv3d: torch.nn.BatchNorm3d}
 
 
-def _fold_conv_bn(conv, bn):
-    if not bn.track_running_stats or bn.running_mean is None or bn.running_var is None:
-        return False
-    with torch.no_grad():
-        gamma = bn.weight if bn.weight is not None else torch.ones_like(bn.running_mean)
-        beta = bn.bias if bn.bias is not None else torch.zeros_like(bn.running_mean)
-        scale = gamma / torch.sqrt(bn.running_var + bn.eps)
-        shape = (-1,) + (1,) * (conv.weight.dim() - 1)
-        conv.weight.mul_(scale.view(shape))
-        bias = conv.bias if conv.bias is not None else torch.zeros_like(bn.running_mean)
-        folded = beta + (bias - bn.running_mean) * scale
-        if conv.bias is None:
-            conv.bias = torch.nn.Parameter(folded)
-        else:
-            conv.bias.copy_(folded)
-    return True
+class _FusedConvBn1d(torch.nn.Conv1d):
+    def __init__(self, conv, bn):
+        super().__init__(conv.in_channels, conv.out_channels, conv.kernel_size, conv.stride, conv.padding,
+                         conv.dilation, conv.groups, bias=False, padding_mode=conv.padding_mode, device="meta")
+        self.weight, self.bias = torch.nn.utils.fusion.fuse_conv_bn_weights(
+            conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias)
+        self.conv, self.bn = conv, bn
+
+    def forward(self, input):
+        if input.ndim == 2:  # BatchNorm1d normalizes the length axis of an unbatched Conv1d output.
+            return self.bn(self.conv(input))
+        return super().forward(input)
 
 
 def fuse(model):
     """Fold each BatchNorm into the Conv directly before it in ``nn.Sequential`` chains
     (inference only): the folded conv replaces the pair, the norm becomes ``Identity``.
     One fused kernel launch instead of two, at the same precision. Models must be in eval
-    mode (running statistics are what gets folded); attribute-style blocks whose norm does
-    not sit in a Sequential next to its conv are left alone. Returns the model."""
+    mode (running statistics are what gets folded). Each eligible position gets its own
+    folded convolution, so other uses of the same module or weights keep their values.
+    Unbatched Conv1d inputs use the original pair. Custom forward paths and layers with
+    forward hooks installed at fusion time keep their original behavior."""
     if any(module.training for module in model.modules()):
         raise RuntimeError("hpu_ops.fuse: fold in eval mode (training folds would bake the "
                            "running statistics the optimizer still updates)")
 
-    def walk(module):
-        for child in list(module.children()):
-            walk(child)
-        if isinstance(module, torch.nn.Sequential):
-            children = list(module.children())
-            for i in range(len(children) - 1):
-                if isinstance(children[i], _CONVS) and isinstance(children[i + 1], _BATCHNORMS) \
-                        and _fold_conv_bn(children[i], children[i + 1]):
-                    module[i + 1] = torch.nn.Identity()
-
-    walk(model)
+    hooks = torch.nn.modules.module
+    if hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+        return model
+    for module in model.modules():
+        if (not isinstance(module, torch.nn.Sequential)
+                or getattr(module.forward, "__func__", None) is not torch.nn.Sequential.forward
+                or type(module).__iter__ is not torch.nn.Sequential.__iter__):
+            continue
+        names = list(module._modules)  # Sequential.forward iterates these entries, including aliases.
+        for a, b in zip(names, names[1:]):
+            conv, bn = module._modules[a], module._modules[b]
+            if (_BATCHNORM_FOR_CONV.get(type(conv)) is type(bn) and conv.out_channels == bn.num_features
+                    and bn.track_running_stats
+                    and bn.running_mean is not None and bn.running_var is not None
+                    and all("forward" not in vars(m) and not (m._forward_pre_hooks or m._forward_hooks)
+                            for m in (conv, bn))):
+                folded = (_FusedConvBn1d(conv, bn).eval() if type(conv) is torch.nn.Conv1d
+                          else torch.nn.utils.fuse_conv_bn_eval(conv, bn))
+                setattr(module, a, folded)
+                setattr(module, b, torch.nn.Identity().eval())
     return model

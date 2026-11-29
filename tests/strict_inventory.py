@@ -60,6 +60,7 @@ def collect(results):
                 row = normalize(row)
                 if row is None:
                     continue
+                mode = r["mode"] if part == "trace_rows" else r.get("strict_mode", r["mode"])
                 k = key(row)
                 e = entries[k]
                 n = row["per_step"]
@@ -68,9 +69,9 @@ def collect(results):
                 if part == "infer_rows":
                     e["infer"].add(r["model"])
                 elif part == "step_rows" or part == "trace_rows":
-                    e["models"][r["mode"]].add(r["model"])
+                    e["models"][mode].add(r["model"])
                 if part == "step_rows":
-                    e["per_step"].setdefault(r["mode"], []).append(n)
+                    e["per_step"].setdefault(mode, []).append(n)
                 e["where"][row["where"]] += 1
                 e["tensors"].add(row["tensors"])
                 e["ops"].add(row["op"])
@@ -89,6 +90,10 @@ def main():
     results = load(sys.argv[1])
     fixes = json.load(open(sys.argv[2])) if len(sys.argv) > 2 else {}
     entries = collect(results)
+    if any(r.get("mode") == "compile" and r.get("ms_per_step") is not None and "dynamo_graphs" not in r
+           for r in results):
+        print("Historical compile rows lack per-model graph counts. Their timings and diagnostic rows use "
+              "the requested mode as their label.\n")
     out = ["| # | source | CPU op | impact | models eager / lazy / compile / inference | count per step "
            "(max) | example caller | proposed fix |", "|---|---|---|---|---|---|---|---|"]
     for i, (k, e) in enumerate(sorted(entries.items(), key=lambda kv: -kv[1]["impact"]), 1):

@@ -48,14 +48,13 @@ result. A NaN scalar bound of ``clamp``
   index, and its non-stable sort pads each row to a power of two with +inf (descending: -inf), so a real infinity
   ties with the padding and its index comes back out of range, at any n that is not a power of two (measured n = 3
   to 5000); its descending sort along a non-last dim returns indices that are no permutation for rows holding -max.
-  sort: two sorts of finite keys along the last dim (``_sorted``); topk / kthvalue: Gaudi's own op on one finite key
+  sort: finite keys along the last dim (``_sorted``); topk / kthvalue: Gaudi's own op on one finite key
   (``_select_key``; exact up to the three largest finite magnitudes, which tie). Every eager call, inference mode and
   ``out=`` included, at the ``BackendSelect`` key (``_select_kernels``: Gaudi reached through the ``.out``
   overloads at the backend key); traced by ``torch.compile`` (on the card: right in 390 of 390 cases), the composite
   at ``Autograd{}``. hpu-ops' own sorts of eigenvalues, singular values and quantile keys use ``internal_sort``
   (Gaudi's sort of ``nan_to_num(x)``: indices in range, NaN kept). A dim longer than ``SORT_MAXN`` keeps Gaudi's
-  op (one warning); a stable sort past what Gaudi's stable kernel takes falls back to the CPU in Habana's bridge, as
-  on main.
+  op (one warning). On bridge 1.21 the stable sort stays on the card through 4096 elements per row.
 """
 import functools
 import math
@@ -597,6 +596,7 @@ def _pool_kernel(op, backward_op, name, nd):
 
 
 SORT_MAXN = (1 << 24) // 3  # the second key (positions + 3 class offsets of n) is exact in float32 up to here
+_LIMITED_STABLE_SORT = "+hpu_1.21." in torch.__version__
 _BACKEND_KEYS = {"cpu": DispatchKey.CPU, "hpu": DispatchKey.HPU, "meta": DispatchKey.Meta}
 
 
@@ -693,8 +693,8 @@ def _sorted(x, d, descending, stable=False):
     """``x`` sorted along ``d`` in torch's order (NaN above +inf, ascending; first, descending), and the indices.
     Gaudi's float sort reads NaN as +inf with an out-of-range index, and its non-stable sort pads a row to a power of
     two with +inf (descending: -inf): a real infinity ties with the padding and its index comes back out of range
-    (measured at n = 3 to 5000). Its stable sort is right without NaN but falls back to the CPU at 1000 elements or
-    along a non-last dim (14-52 ms at 22000 rows of 1000; non-stable: 0.1-0.3 ms). So two sorts of finite keys.
+    (measured at n = 3 to 5000). The 1.21 bridge accepts stable finite-key sorts of up to 37 elements along the last
+    dim of a batched input. Above 37, up to 4096, equal keys are ordered by their original position on the card.
     First ``nan_to_num(x)`` (NaN and +-inf as +-max; stable when asked): right but for the order among max, +inf and
     NaN (among -max and -inf). Then the positions ``p`` of that order (a scatter of the first sort's indices)
     shifted by ``n`` per class, read off ``x - key`` (0 for a finite value, +-inf for +-inf, NaN for NaN): ``p + n``
@@ -713,7 +713,21 @@ def _sorted(x, d, descending, stable=False):
         xt = x if last else x.movedim(d, -1).contiguous()
         mx = _held_max(x).max
         key = torch.nan_to_num(xt, nan=mx, posinf=mx, neginf=-mx)
-        _, i = sort(key, stable=stable, dim=-1, descending=descending)
+        if stable and _LIMITED_STABLE_SORT and 37 < n <= 4096:
+            values, i = sort(key, stable=False, dim=-1, descending=descending)
+            changes = torch.cat((torch.zeros_like(values[..., :1], dtype=torch.bool),
+                                 values[..., 1:] != values[..., :-1]), -1)
+            # Every key is distinct and at most n*n - 1, exactly representable in float32 through n=4096.
+            position = i.float()
+            tie_key = changes.cumsum(-1, dtype=torch.float32) * n + position
+            _, order = sort(tie_key, stable=False, dim=-1)
+            # The lazy bridge cannot gather int64 data. Positions 0..4095 are exact as float32.
+            i = position.gather(-1, order).long()
+        elif stable and _LIMITED_STABLE_SORT and key.ndim == 1 and n <= 37:
+            _, i = sort(key.unsqueeze(0), stable=True, dim=-1, descending=descending)
+            i = i.squeeze(0)
+        else:
+            _, i = sort(key, stable=stable, dim=-1, descending=descending)
         # each element's position in that order (float data, int64 index)
         p = torch.empty(xt.shape, dtype=torch.float32, device=x.device).scatter_(
             -1, i, _positions(n, x.device, x).expand(xt.shape))

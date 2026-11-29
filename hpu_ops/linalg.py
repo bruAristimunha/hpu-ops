@@ -277,11 +277,15 @@ def _bind(op, args, kwargs):
     return tuple(args) + tuple(kwargs[a.name] if a.name in kwargs else a.default_value for a in rest)
 
 
+def _warn_float64_cpu(name):
+    if name not in _WARNED:
+        _WARNED.add(name)
+        warnings.warn(FLOAT64_WARNING.format(name=name), stacklevel=3)
+
+
 def _takes_tensors(device_type, name, tensors):
     if device_type == "hpu" and any(t.dtype == torch.float64 for t in tensors):
-        if name not in _WARNED:
-            _WARNED.add(name)
-            warnings.warn(FLOAT64_WARNING.format(name=name), stacklevel=2)
+        _warn_float64_cpu(name)
         return False
     allowed = (torch.float32,) if device_type == "hpu" else (torch.float32, torch.float64)
     return all(t.dtype in allowed and static(*t.shape) and t.numel() > 0 for t in tensors)
@@ -534,6 +538,17 @@ def _traced_with_grad(args, kwargs):
     return any(_tracing(t) for t in tensors)
 
 
+def _autograd_fallback(op, args, kwargs):
+    tensors = [x for x in pytree.tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
+    if (any(t.dtype == torch.float64 for t in tensors) and not _transformed(*tensors)
+            and not any(_tracing(t) for t in tensors)):
+        # Redispatching a declined float64 call at Autograd can re-enter our kernel on Gaudi2 (#116).
+        if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+            return _on_cpu(op, args, kwargs)
+        return _below_autograd(op, *args, **kwargs)
+    return op._op_dk(DispatchKey.Autograd, *args, **kwargs)
+
+
 def _kernels(device_type, op, name, function, takes, backend=True, traced=None):
     """The ``(op, key, kernel)`` entries for ``register_kernels``: ``function`` for the calls ``takes`` accepts, else
     ``op``'s own kernel at autograd, and the CPU below it. With ``backend=False`` only the autograd entry is made:
@@ -551,22 +566,7 @@ def _kernels(device_type, op, name, function, takes, backend=True, traced=None):
             return function.apply(*_bind(op, args, kwargs))
         if traced is not None and _traced_with_grad(args, kwargs):
             return traced.apply(op, *_bind(op, args, kwargs))
-        tensors = [x for x in pytree.tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
-        if (any(x.dtype == torch.float64 for x in tensors) and not _transformed(*tensors)
-                and not any(_tracing(t) for t in tensors)):
-            # Habana has no Autograd kernel below this one for the linalg ops, so
-            # redispatching at the Autograd key recurses into this kernel until the
-            # stack overflows (segfault on every declined float64 call, e.g.
-            # linalg.cholesky in GraphCSPNet.fit_graph). With grad required, the
-            # CPU route called here (its device copies stay in the autograd graph,
-            # as Habana's own float64 fallback behaves); without, below autograd,
-            # where the backend kernel routes float64 to the same CPU route.
-            # Transformed calls (vmap, forward-mode AD) keep the Autograd
-            # fallthrough: their tangents and batching rules live there.
-            if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
-                return _on_cpu(op, args, kwargs)
-            return _below_autograd(op, *args, **kwargs)
-        return op._op_dk(DispatchKey.Autograd, *args, **kwargs)
+        return _autograd_fallback(op, args, kwargs)
 
     def backend_kernel(*args, **kwargs):  # below autograd: inference mode, tracers' decompositions
         if takes(*args, **kwargs):

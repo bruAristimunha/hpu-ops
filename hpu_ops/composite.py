@@ -308,18 +308,69 @@ def install_sdpa(device_type):
     ])
 
 
+_PAIRED_UNIQUE_BRIDGE = torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4"
+_PAIRED_UNIQUE_MAX_CELLS = 1 << 20  # bound the batched rank and int64 permutation buffers
+
+
+def _paired_unique_takes(rows):
+    """The measured eager Gaudi2 range. Beyond 4096 rows, the packed pair key can exceed exact float32 integers."""
+    n, width = rows.shape
+    if not (_PAIRED_UNIQUE_BRIDGE and 256 <= n <= 4096 and width >= 8 and rows.numel() <= _PAIRED_UNIQUE_MAX_CELLS
+            and rows.dtype in (torch.float32, torch.bfloat16, torch.float16)):
+        return False
+    from . import extrema, tpc
+    return extrema._SELECT.get(rows.device.type, False) and tpc._gaudi2() and not tpc.lazy_mode()
+
+
+def _column_ranks(values, order, has_nan=False):
+    """Rank each column's sorted values, then scatter the dense ranks back to input row order."""
+    previous = values[..., :-1]
+    different = values[..., 1:] != previous
+    if has_nan:
+        # Consecutive NaNs have the same sorting key. Their original rows still compare unequal in _unique_rows.
+        different = different & ~previous.isnan()
+    first = torch.zeros_like(values[..., :1], dtype=torch.bool)
+    ranks = torch.cat((first, different), dim=-1).cumsum(dim=-1, dtype=torch.float32)
+    return torch.empty_like(ranks).scatter_(-1, order, ranks)
+
+
+@torch.no_grad()
+def _paired_row_order(rows):
+    """Lexicographic permutation from adjacent column pairs, keeping the per-column sort's order among tied rows."""
+    from .extrema import internal_sort
+
+    n = rows.shape[0]
+    # The per-column algorithm first sorts the last column unstably. Its tie order chooses the signed-zero
+    # representative of equal rows and the individual inverse IDs of otherwise identical rows with NaNs.
+    base = rows[:, -1].contiguous().argsort()
+    values, order = rows.mT.contiguous().sort(dim=-1)
+    ranks = _column_ranks(values, order, has_nan=True)
+    while True:
+        pairs = ranks.shape[0] // 2
+        # Dense ranks are in [0, n-1]. The largest pair code is n*n-1 <= 2**24-1, exact in float32.
+        keys = ranks[:2 * pairs:2] * n + ranks[1::2]
+        if ranks.shape[0] == 2:
+            return base[keys[0, base].argsort(stable=True)]
+        values, order = internal_sort(keys, keys=True)  # finite nonnegative codes, no NaN or infinity padding
+        next_ranks = _column_ranks(values, order)
+        ranks = torch.cat((next_ranks, ranks[-1:])) if ranks.shape[0] % 2 else next_ranks
+
+
 def _unique_rows(rows, return_inverse, return_counts):
-    """Unique rows of a (N, D) tensor, sorted lexicographically (stable sort per column, last
-    column first), with ATen's inverse (unique id per input row) and counts. NaN rows stay
+    """Unique rows of a (N, D) tensor, sorted lexicographically, with ATen's inverse (unique id
+    per input row) and counts. NaN rows stay
     distinct, as in ATen. Row selection is a bool-mask index: Habana executes it on the card,
     where its own ``unique`` copies to the CPU."""
     n = rows.shape[0]
     empty_i = torch.empty(0, dtype=torch.int64, device=rows.device)
     if n == 0:
         return rows, empty_i, empty_i
-    order = torch.arange(n, device=rows.device)
-    for col in range(rows.shape[1] - 1, -1, -1):
-        order = order[torch.argsort(rows[order, col], stable=(col < rows.shape[1] - 1))]
+    if _paired_unique_takes(rows):
+        order = _paired_row_order(rows)
+    else:
+        order = torch.arange(n, device=rows.device)
+        for col in range(rows.shape[1] - 1, -1, -1):
+            order = order[torch.argsort(rows[order, col], stable=(col < rows.shape[1] - 1))]
     sorted_rows = rows[order]
     first = torch.ones(n, dtype=torch.bool, device=rows.device)
     if n > 1:

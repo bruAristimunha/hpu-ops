@@ -975,6 +975,63 @@ def test_unique_dim_and_flat_match_aten():
     assert not composite._unique_takes(x, 0, False)  # sorted=False keeps ATen
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_paired_unique_preserves_rows_and_their_inverse_ids(monkeypatch, dtype):
+    from hpu_ops import extrema, tpc
+
+    monkeypatch.setattr(composite, "_PAIRED_UNIQUE_BRIDGE", True)
+    monkeypatch.setattr(extrema, "_LIMITED_STABLE_SORT", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
+    g = torch.Generator().manual_seed(23)
+    rows = torch.randint(-4, 5, (257, 17), generator=g).to(dtype)
+    rows[32:] = rows[:225].clone()
+    # torch.unique(dim=) on CPU orders mixed NaN rows differently from the existing on-card sort.
+    # Preserve the latter's exact row, sign bits and individual inverse ID for every NaN occurrence.
+    special = rows.clone()
+    special[:2] = 0.
+    special[1] = -0.
+    special[2:5] = float("nan")
+    special[5::7, 2] = float("inf")
+    special[6::9, 1] = -float("inf")
+    native = torch.unique(rows, dim=0, return_counts=True, return_inverse=True)
+    with cpu_as_hpu(extrema._install_select), cpu_as_hpu(composite.install_unique):
+        assert composite._paired_unique_takes(rows)
+        for got, want in zip(torch.unique(rows, dim=0, return_counts=True, return_inverse=True), native):
+            assert torch.equal(got, want)
+        for inv, counts in ((True, True), (True, False), (False, True), (False, False)):
+            def call():
+                return torch.unique(special.mT, dim=1, return_inverse=inv, return_counts=counts)
+
+            with monkeypatch.context() as sequential:
+                sequential.setattr(composite, "_PAIRED_UNIQUE_BRIDGE", False)
+                expected = call()
+            actual = call()
+            for got, want in zip(actual if isinstance(actual, tuple) else (actual,),
+                                 expected if isinstance(expected, tuple) else (expected,)):
+                assert got.shape == want.shape and got.dtype == want.dtype
+                assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
+def test_paired_unique_limits_exact_ranks_and_temporary_storage(monkeypatch):
+    from hpu_ops import extrema, tpc
+
+    monkeypatch.setattr(composite, "_PAIRED_UNIQUE_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
+    monkeypatch.setitem(extrema._SELECT, "meta", True)
+    for shape, dtype, accepted in [((4096, 256), torch.float32, True), ((4097, 8), torch.float32, False),
+                                   ((4096, 257), torch.float32, False), ((256, 7), torch.float32, False),
+                                   ((255, 8), torch.float32, False), ((256, 8), torch.int64, False),
+                                   ((256, 8), torch.float64, False)]:
+        assert composite._paired_unique_takes(torch.empty(shape, dtype=dtype, device="meta")) == accepted
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: True)
+    assert not composite._paired_unique_takes(torch.empty((256, 8), device="meta"))
+    # The final row gives dense rank 4095 in both members of every pair, producing exactly 2**24 - 1.
+    rows = torch.arange(4096, dtype=torch.float32)[:, None].expand(-1, 8)
+    assert torch.equal(composite._paired_row_order(rows), torch.arange(4096))
+
+
 def test_unique_default_without_inverse_on_nonempty_tensor():
     x = torch.tensor([3, 1, 3, 2], dtype=torch.int64)
     want = torch.unique(x)
