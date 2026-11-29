@@ -30,7 +30,7 @@ import torch
 import torch.utils._pytree as pytree
 
 from . import tpc
-from ._dispatch import _once, count
+from ._dispatch import _STATE, _once, count
 
 _PATCHED = False
 _AS_STRIDED_DECOMP_OPS = (
@@ -42,6 +42,16 @@ _CONV2D = (torch.conv2d, torch.ops.aten.conv2d, torch.ops.aten.conv2d.default, t
 _CONVOLUTION = (torch.convolution, torch._convolution, torch.ops.aten.convolution,
                 torch.ops.aten.convolution.default, torch.ops.aten._convolution,
                 torch.ops.aten._convolution.default, torch.ops.aten._convolution.deprecated)
+
+
+_SDPA = (torch.nn.functional.scaled_dot_product_attention, torch.ops.aten.scaled_dot_product_attention,
+         torch.ops.aten.scaled_dot_product_attention.default)
+
+
+def _example_value(node):
+    if isinstance(node, torch.fx.Node):
+        return node.meta.get("example_value", node.meta.get("val"))
+    return None
 
 
 def _has_dynamic_conv2d(graph, device_type):
@@ -56,11 +66,27 @@ def _has_dynamic_conv2d(graph, device_type):
         elif node.target not in _CONV2D:
             continue
         input_node = node.args[0] if node.args else node.kwargs.get("input")
-        if isinstance(input_node, torch.fx.Node):
-            value = input_node.meta.get("example_value", input_node.meta.get("val"))
-            if (isinstance(value, torch.Tensor) and value.device.type == device_type and value.ndim == 4
-                    and isinstance(value.shape[0], torch.SymInt)):
-                return True
+        value = _example_value(input_node)
+        if (isinstance(value, torch.Tensor) and value.device.type == device_type and value.ndim == 4
+                and isinstance(value.shape[0], torch.SymInt)):
+            return True
+    return False
+
+
+def _has_repeated_dynamic_sdpa_backward(graph, device_type):
+    """Two differentiable fused attention calls in one symbolic-batch graph (NeuroRVQ, #42)."""
+    if not _STATE.get("vendor_fused_attention"):
+        return False
+    found = False
+    for node in graph.nodes:
+        if node.op == "call_function" and node.target in _SDPA:
+            query = _example_value(node.args[0] if node.args else node.kwargs.get("query"))
+            result = _example_value(node)
+            if (isinstance(result, torch.Tensor) and result.requires_grad and isinstance(query, torch.Tensor)
+                    and query.device.type == device_type and query.ndim >= 3 and isinstance(query.shape[0], torch.SymInt)):
+                if found:
+                    return True
+                found = True
     return False
 
 
@@ -69,14 +95,14 @@ def _compile_dynamic_graph(graph_module, example_inputs, *, device_type="hpu"):
 
     backend = lookup_backend("hpu_backend")
     # Dynamo stores higher-order op bodies (e.g. activation checkpointing) as FX submodules.
-    if any(_has_dynamic_conv2d(module.graph, device_type)
+    if any(_has_dynamic_conv2d(module.graph, device_type) or _has_repeated_dynamic_sdpa_backward(module.graph, device_type)
            for module in graph_module.modules() if isinstance(module, torch.fx.GraphModule)):
         return backend(graph_module, example_inputs, options={"force_static_compile": True})
     return backend(graph_module, example_inputs)
 
 
 def dynamic_compile_backend():
-    """On Gaudi2 bridge 1.21.4, specialize **device recipes** for symbolic-batch Conv2d (#42).
+    """On Gaudi2 bridge 1.21.4, specialize recipes for symbolic-batch Conv2d and stacked fused SDPA backward (#42).
 
     Dynamo keeps its symbolic graph. The bridge captures the option in each recipe module
     and caches its static recipes by input shape. Other graphs keep the bridge defaults.

@@ -245,8 +245,10 @@ def _enable():
             os.environ[f"PT_HPU_DISABLE_{name}"] = "True"
     from . import habana_patch
 
-    habana_patch.patch_recipe_compiler()  # #63: dynamic-compile KeyError in Habana's backend
     try:
+        # Read this before install_sdpa fills the same dispatch key with its math fallback.
+        vendor_fused_attention = _attention_fused()
+        habana_patch.patch_recipe_compiler()  # #63: dynamic-compile KeyError in Habana's backend
         undo = _install("hpu")
         try:
             # #121: Habana's compiled unfold/diagonal decompositions emit as_strided on dense
@@ -270,15 +272,17 @@ def _enable():
                 raise RuntimeError("hpu_ops: undo called while enable() is still installing")
             undo()
             del _STATE["undo"]
+            del _STATE["vendor_fused_attention"]
             restore_passes()
 
     _STATE["undo"] = undo_once
+    _STATE["vendor_fused_attention"] = vendor_fused_attention
     _STATE["enabling"] = True
     try:
         _strict_from_env()
         for caught in path_warnings:  # last, as the attention hint: under -W error the fixes are already in
             warnings.warn(caught.message, stacklevel=2)
-        if not _attention_fused():
+        if not vendor_fused_attention:
             warnings.warn(ATTENTION_HINT, stacklevel=2)
     finally:
         _STATE.pop("enabling", None)
