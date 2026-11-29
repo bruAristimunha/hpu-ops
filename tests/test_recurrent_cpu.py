@@ -59,6 +59,63 @@ def test_recurrent_outputs_gradients_and_strides(kind, batch_first):
     assert module.state_dict().keys() == original.state_dict().keys()
 
 
+@pytest.mark.parametrize("grad_source", ["frozen", "no_grad", "input", "state", "weights"])
+def test_gru_uses_longer_blocks_only_when_gradients_are_unneeded(monkeypatch, grad_source):
+    torch.manual_seed(19)
+    native = nn.GRU(1, 5, batch_first=True).requires_grad_(grad_source in ("no_grad", "weights"))
+    optimized = recurrent.compile_modules(copy.deepcopy(native), "cpu", "aot_eager")
+    x = torch.randn(2, 95, 1, requires_grad=grad_source == "input")
+    hx = torch.randn(1, 2, 5, requires_grad=grad_source == "state")
+    blocks = []
+
+    def run(steps, *inputs):
+        blocks.append(steps.size(0))
+        return recurrent._gru_block(steps, *inputs)
+
+    monkeypatch.setattr(recurrent, "_compiled", lambda function, backend: run)
+    with torch.set_grad_enabled(grad_source != "no_grad"):
+        actual = optimized(x, hx)
+        expected = native(x, hx)
+    want_blocks = [32, 32, 16, 8, 4, 2, 1] if grad_source in ("frozen", "no_grad") else [8] * 11 + [7]
+    assert blocks == want_blocks
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=3e-6)
+
+
+def test_gru_reuses_frozen_graphs_when_training_and_evaluation_alternate():
+    executions = 0
+
+    def backend(graph, example_inputs):
+        def run(*args):
+            nonlocal executions
+            executions += 1
+            return graph(*args)
+
+        return run
+
+    module = recurrent.compile_modules(nn.GRU(1, 5, batch_first=True), "cpu", backend)
+    x = torch.randn(2, 32, 1)
+    hx = torch.randn(1, 2, 5)
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(cache_size_limit=1):
+            module.requires_grad_(False)
+            frozen, _ = module(x, hx)
+            module.requires_grad_(True)
+            hx.requires_grad_()
+            with torch.no_grad():
+                evaluation, _ = module(x, hx)
+            torch.testing.assert_close(evaluation, frozen)
+            assert executions == 2
+
+            training, _ = module(x, hx)
+            training.sum().backward()
+            assert hx.grad is not None and module.weight_ih_l0.grad is not None
+            assert executions == 6  # Two long frozen blocks and four eight-step training blocks.
+    finally:
+        torch._dynamo.reset()
+        recurrent._compiled.cache_clear()
+
+
 @pytest.mark.parametrize("kind", ["gru", "lstm"])
 def test_recurrent_uses_current_weights_and_survives_copy_and_save(kind):
     original, x, _ = fixture(kind)
