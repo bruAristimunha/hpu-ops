@@ -77,6 +77,29 @@ def test_ds_matmul_bounds_tree_storage_and_preserves_cancellation(monkeypatch, l
     torch.testing.assert_close(hi.double() + lo.double(), torch.full((2, 3, 2), 2., dtype=a.dtype), rtol=0, atol=0)
 
 
+def test_float32_seed_avoids_the_gaudi_contiguous_offset_cast():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Casts(TorchDispatchMode):
+        def __init__(self):
+            self.inputs = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._to_copy.default:
+                x = args[0]
+                self.inputs.append((x.numel(), x.is_contiguous(), x.storage_offset()))
+            return func(*args, **(kwargs or {}))
+
+    base = torch.arange(48, dtype=torch.float64).reshape(12, 2, 2)
+    for view, cast_elements in ((base[:1], 4), (base[3:4], 8), (base[3:4].mT, 4), (base.flatten()[1:2], 2)):
+        with Casts() as casts:
+            actual = eigh._float32_seed(view)
+        assert len(casts.inputs) == 1
+        count, contiguous, offset = casts.inputs[0]
+        assert count == cast_elements and (offset == 0 or not contiguous)
+        torch.testing.assert_close(actual, view.float(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("uplo", ["l", "U"])
 @pytest.mark.parametrize("compile_step", [False, True])
 def test_ds_eigh_dispatch_preserves_triangle_dtype_and_derivative(monkeypatch, uplo, compile_step):
