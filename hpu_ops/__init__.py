@@ -440,43 +440,26 @@ _CONVS = (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)
 _BATCHNORMS = (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d)
 
 
-def _fold_conv_bn(conv, bn):
-    if not bn.track_running_stats or bn.running_mean is None or bn.running_var is None:
-        return False
-    with torch.no_grad():
-        gamma = bn.weight if bn.weight is not None else torch.ones_like(bn.running_mean)
-        beta = bn.bias if bn.bias is not None else torch.zeros_like(bn.running_mean)
-        scale = gamma / torch.sqrt(bn.running_var + bn.eps)
-        shape = (-1,) + (1,) * (conv.weight.dim() - 1)
-        conv.weight.mul_(scale.view(shape))
-        bias = conv.bias if conv.bias is not None else torch.zeros_like(bn.running_mean)
-        folded = beta + (bias - bn.running_mean) * scale
-        if conv.bias is None:
-            conv.bias = torch.nn.Parameter(folded)
-        else:
-            conv.bias.copy_(folded)
-    return True
-
-
 def fuse(model):
     """Fold each BatchNorm into the Conv directly before it in ``nn.Sequential`` chains
     (inference only): the folded conv replaces the pair, the norm becomes ``Identity``.
     One fused kernel launch instead of two, at the same precision. Models must be in eval
-    mode (running statistics are what gets folded); attribute-style blocks whose norm does
-    not sit in a Sequential next to its conv are left alone. Returns the model."""
+    mode (running statistics are what gets folded). Each eligible position gets its own
+    folded convolution, so other uses of the same module or weights keep their values.
+    Custom forward paths and layers with forward hooks keep their original behavior."""
     if any(module.training for module in model.modules()):
         raise RuntimeError("hpu_ops.fuse: fold in eval mode (training folds would bake the "
                            "running statistics the optimizer still updates)")
 
-    def walk(module):
-        for child in list(module.children()):
-            walk(child)
-        if isinstance(module, torch.nn.Sequential):
-            children = list(module.children())
-            for i in range(len(children) - 1):
-                if isinstance(children[i], _CONVS) and isinstance(children[i + 1], _BATCHNORMS) \
-                        and _fold_conv_bn(children[i], children[i + 1]):
-                    module[i + 1] = torch.nn.Identity()
-
-    walk(model)
+    for module in model.modules():
+        if not isinstance(module, torch.nn.Sequential) or type(module).forward is not torch.nn.Sequential.forward:
+            continue
+        for i in range(len(module) - 1):
+            conv, bn = module[i], module[i + 1]
+            if (type(conv) in _CONVS and type(bn) in _BATCHNORMS and bn.track_running_stats
+                    and bn.running_mean is not None and bn.running_var is not None
+                    and not (conv._forward_pre_hooks or conv._forward_hooks
+                             or bn._forward_pre_hooks or bn._forward_hooks)):
+                module[i] = torch.nn.utils.fuse_conv_bn_eval(conv, bn)
+                module[i + 1] = torch.nn.Identity().eval()
     return model
