@@ -229,6 +229,28 @@ def wrap_as_strided_decomp(original, name, device_type="hpu"):
     return wrapped
 
 
+def _pad_overlapping_unfold(original, device_type):
+    """Keep an equal-element leading-axis window distinct from a dense reshape in the Gaudi2 compiler."""
+
+    @functools.wraps(original)
+    def unfold(self, dimension, size, step):
+        ndim = self.ndim
+        if (self.device.type == device_type and self.layout == torch.strided and ndim
+                and dimension in (0, -ndim) and 0 < step < size <= self.shape[0]
+                and self.dtype in (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64)
+                and tpc._gaudi2()):
+            windows = (self.shape[0] - size) // step + 1
+            if windows > 1 and windows * size == self.shape[0]:
+                # The compiler can replace this overlapping view by a dense reshape when the sizes match.
+                # One spare leading slice gives the view a distinct element count. Retain the original windows.
+                count("unfold_equal_size_compile")
+                padded = torch.cat((self, self[:1]), dim=0)
+                return original(padded, dimension, size, step).narrow(0, 0, windows)
+        return original(self, dimension, size, step)
+
+    return unfold
+
+
 def _backend_decompositions():
     try:
         from habana_frameworks.torch.dynamo.compile_backend import decomposition
@@ -258,6 +280,9 @@ def patch_as_strided_decompositions(table=None, device_type="hpu"):
         if fn is None or getattr(fn, "_hpu_ops_as_strided_patch", False):
             continue
         wrapped = wrap_as_strided_decomp(fn, name, device_type=device_type)
+        if (op == torch.ops.aten.unfold.default
+                and torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4"):
+            wrapped = _pad_overlapping_unfold(wrapped, device_type)
         originals[op] = fn
         installed[op] = wrapped
         table[op] = wrapped
@@ -290,7 +315,8 @@ def patch_unfold_backward(table=None, device_type="hpu"):
             axis = dimension % ndim
             length = input_size[axis]
             windows = (length - size) // step + 1
-            if size <= length and (axis == 0 or (step < size and windows * size == length)):
+            if (size <= length <= torch.iinfo(torch.int32).max
+                    and (axis == 0 or (step < size and windows > 1 and windows * size == length))):
                 # Flattening an unfolded arange can erase overlap when its element count equals the base's.
                 # The bridge's accumulating _unsafe_index_put also fails to compile on the leading axis.
                 starts = torch.arange(windows, dtype=torch.int32, device=grad.device) * step
