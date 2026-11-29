@@ -256,6 +256,7 @@ def _enable():
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
             undo = chain([undo, habana_patch.patch_seanet_backward()])
             undo = chain([undo, habana_patch.patch_channel_glu_decomposition()])
+            undo = chain([undo, habana_patch.patch_bf16_tanh_gelu()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
             elif vendor_fused_attention:

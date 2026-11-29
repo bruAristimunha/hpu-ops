@@ -297,6 +297,44 @@ def patch_channel_glu_decomposition(table=None, device_type="hpu"):
     return _once(undo)
 
 
+def patch_bf16_tanh_gelu(table=None, device_type="hpu"):
+    """Trace compiled BF16 tanh GELU on Gaudi2 1.21.4 through its more accurate float32 kernel."""
+    if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
+        return _once(lambda: None)
+    if table is None:
+        table = _backend_decompositions()
+    forward = torch.ops.aten.gelu.default
+    backward = torch.ops.aten.gelu_backward.default
+    if table is None or forward in table or backward in table:
+        return _once(lambda: None)
+
+    def takes(input, approximate):
+        return (approximate == "tanh" and input.dtype == torch.bfloat16 and input.device.type == device_type
+                and input.layout == torch.strided and tpc._gaudi2())
+
+    def gelu(input, *, approximate="none"):
+        if not takes(input, approximate):
+            return NotImplemented
+        count("gelu_tanh_bf16")
+        return forward(input.float(), approximate=approximate).to(input.dtype)
+
+    def gelu_backward(grad_output, input, *, approximate="none"):
+        if grad_output.dtype != torch.bfloat16 or not takes(input, approximate):
+            return NotImplemented
+        count("gelu_tanh_bf16_backward")
+        return backward(grad_output.float(), input.float(), approximate=approximate).to(input.dtype)
+
+    replacements = {forward: gelu, backward: gelu_backward}
+    table.update(replacements)
+
+    def undo():
+        for op, fn in replacements.items():
+            if table.get(op) is fn:
+                del table[op]
+
+    return _once(undo)
+
+
 def _activated_pad_grad(node):
     """The derivative of the ELU or scale before SEANet's reflection-padded convolution."""
     aten = torch.ops.aten
