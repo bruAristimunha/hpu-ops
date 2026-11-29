@@ -76,24 +76,55 @@ def _has_dynamic_conv2d(graph, device_type):
     return False
 
 
-def _has_repeated_dynamic_sdpa_backward(graph, device_type):
-    """Two differentiable fused attention calls in one symbolic-batch graph (NeuroRVQ, #42)."""
+def _needs_static_sdpa_recipes(graph, device_type, *, include_stacked):
+    """Gaudi2 1.21.4 miscompiles mixed math/fused backward and stacked fused backward at a symbolic batch."""
     if not _STATE.get("vendor_fused_attention"):
         return False
-    found = False
+    learned = fused = False
+    fused_backwards = 0
     for node in graph.nodes:
-        if node.op == "call_function" and node.target in _SDPA:
-            mask = _example_value(node.args[3] if len(node.args) > 3 else node.kwargs.get("attn_mask"))
-            if composite._learned_sdpa_mask(mask, device_type):
-                continue  # AOTAutograd traces this call through ATen's math implementation.
-            query = _example_value(node.args[0] if node.args else node.kwargs.get("query"))
-            result = _example_value(node)
-            if (isinstance(result, torch.Tensor) and result.requires_grad and isinstance(query, torch.Tensor)
-                    and query.device.type == device_type and query.ndim >= 3 and isinstance(query.shape[0], torch.SymInt)):
-                if found:
-                    return True
-                found = True
+        if node.op != "call_function" or node.target not in _SDPA:
+            continue
+        query = _example_value(node.args[0] if node.args else node.kwargs.get("query"))
+        result = _example_value(node)
+        if (not isinstance(query, torch.Tensor) or query.device.type != device_type or query.ndim < 3
+                or not isinstance(query.shape[0], torch.SymInt) or not isinstance(result, torch.Tensor)):
+            continue
+        mask = _example_value(node.args[3] if len(node.args) > 3 else node.kwargs.get("attn_mask"))
+        if result.requires_grad and composite._learned_sdpa_mask(mask, device_type):
+            learned = True  # AOTAutograd traces this call through ATen's math implementation.
+        else:
+            fused = True  # Still fused when the learned mask is the graph's only differentiable input.
+            fused_backwards += int(result.requires_grad)
+        if (learned and fused) or (include_stacked and fused_backwards >= 2):
+            return True
     return False
+
+
+def patch_mixed_sdpa_recipes(name="hpu_backend", device_type="hpu"):
+    """Protect the registered backend when the learned-mask tracing shim introduces mixed attention paths."""
+    if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
+        return _once(lambda: None)
+    from torch._dynamo.backends import registry
+
+    original = registry.lookup_backend(name)
+
+    @functools.wraps(original)
+    def backend(graph_module, example_inputs, **kwargs):
+        options = kwargs.get("options") or {}
+        if (not options.get("force_static_compile") and any(
+                _needs_static_sdpa_recipes(module.graph, device_type, include_stacked=False)
+                for module in graph_module.modules() if isinstance(module, torch.fx.GraphModule)) and tpc._gaudi2()):
+            kwargs["options"] = {**options, "force_static_compile": True}
+        return original(graph_module, example_inputs, **kwargs)
+
+    registry._COMPILER_FNS[name] = backend
+
+    def undo():
+        if registry._COMPILER_FNS.get(name) is backend:
+            registry._COMPILER_FNS[name] = original
+
+    return _once(undo)
 
 
 def _compile_dynamic_graph(graph_module, example_inputs, *, device_type="hpu"):
@@ -101,14 +132,15 @@ def _compile_dynamic_graph(graph_module, example_inputs, *, device_type="hpu"):
 
     backend = lookup_backend("hpu_backend")
     # Dynamo stores higher-order op bodies (e.g. activation checkpointing) as FX submodules.
-    if any(_has_dynamic_conv2d(module.graph, device_type) or _has_repeated_dynamic_sdpa_backward(module.graph, device_type)
+    if any(_has_dynamic_conv2d(module.graph, device_type)
+           or _needs_static_sdpa_recipes(module.graph, device_type, include_stacked=True)
            for module in graph_module.modules() if isinstance(module, torch.fx.GraphModule)):
         return backend(graph_module, example_inputs, options={"force_static_compile": True})
     return backend(graph_module, example_inputs)
 
 
 def dynamic_compile_backend():
-    """On Gaudi2 bridge 1.21.4, specialize recipes for symbolic-batch Conv2d and stacked fused SDPA backward (#42).
+    """On Gaudi2 bridge 1.21.4, specialize recipes for symbolic-batch Conv2d and affected SDPA backward graphs (#42).
 
     Dynamo keeps its symbolic graph. The bridge captures the option in each recipe module
     and caches its static recipes by input shape. Other graphs keep the bridge defaults.
