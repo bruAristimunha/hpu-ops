@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from . import ds_eigh, tpc
 from .extrema import internal_sort
-from .linalg import _function, _kernels, _takes, _tracing, register_paired
+from .linalg import _function, _transformed, _warn_float64_cpu, register_paired
 
 aten = torch.ops.aten
 JACOBI_SWEEPS = 10
@@ -58,17 +58,19 @@ def _tpc_takes(device_type):
     """``_takes`` for eigh, and on ``hpu`` also: the TPC kernel ready (n <= ``tpc.EIGH_MAXN`` the Jacobi kernel, past it
     the block Jacobi of ``hpu_ops.jacobi`` on the card). Otherwise the call is declined and takes hpu-ops' own CPU
     route, which beats the composite on Gaudi2."""
-    takes = _takes(device_type, "eigh")
-
-    def tpc_takes(*args, **kwargs):
+    def tpc_takes(A, UPLO="L", compute_v=True):
         if device_type == "hpu" and _is_gaudi1():
-            return False  # Gaudi1: the TPC Jacobi kernel fails at graph load there (#110)
-        if not takes(*args, **kwargs):
             return False
-        if device_type == "hpu" and _tracing(args[0]):
-            return False  # traced: the graph keeps aten._linalg_eigh, the kernel runs at run time (linalg's note)
-        if device_type == "hpu" and args[0].shape[-1] > tpc.EIGH_MAXN and os.environ.get(LARGE_EIGH) == "cpu":
-            return False  # the opt-out: hpu-ops' CPU route past the kernel (see LARGE_EIGH)
+        if _transformed(A) or A.dtype not in (torch.float32, torch.float64):
+            return False
+        if device_type == "hpu" and A.dtype == torch.float64 and not _ds_requested(A):
+            _warn_float64_cpu("eigh")
+            return False
+        # The opaque eigh_card node resolves symbolic sizes at runtime.
+        if A.ndim < 2 or A.shape[-1] != A.shape[-2] or A.numel() == 0:
+            return False
+        if device_type == "hpu" and os.environ.get(LARGE_EIGH) == "cpu" and A.shape[-1] > tpc.EIGH_MAXN:
+            return False
         return device_type != "hpu" or tpc.ready()
 
     return tpc_takes
@@ -209,7 +211,7 @@ try:
         """``_linalg_eigh`` as a custom op (#83): dynamo traces it as one opaque node with a
         registered fake and backward, where the ``autograd.Function`` it replaces broke compiled
         graphs into fragments (GraphCSPNet: ~80 breaks/step). The compute is ``Eigh.compute``."""
-        return Eigh.compute(A, UPLO, compute_v)
+        return _card_compute(A, UPLO, compute_v)
 
     @eigh_card.register_fake
     def _eigh_card_fake(A, UPLO, compute_v):
@@ -245,23 +247,22 @@ try:
     @eigh_card.register_kernel("hpu")
     def _eigh_card_hpu(A, UPLO, compute_v):
         # the backend kernel Habana's recipe compiler lowers the custom op to
-        return Eigh.compute(A, UPLO, compute_v)
+        return _card_compute(A, UPLO, compute_v)
 except Exception:  # noqa: BLE001  (already registered on reimport, or an older torch)
     eigh_card = torch.ops.hpu_ops.eigh_card
 
 
-def _eigh_traced(device_type):
-    """The traced (compiled-graph) route to ``eigh_card``: on ``device_type`` tensors the graph
-    node becomes the custom op, whose registered backward replaces the Functions AOT's own
-    derivative would have called. Other devices keep the aten op."""
+def _eigh_traced(device_type, takes):
+    """Record our custom op only for calls the runtime handles, preserving torch's decomposition on a decline."""
     op = aten._linalg_eigh.default
+    key = torch._C.DispatchKey.CompositeImplicitAutograd
+    has_original = key in op.py_kernels or torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), key)
 
     def traced(original):
         def kernel(A, UPLO="L", compute_v=True):
-            if (A.device.type == device_type and A.is_floating_point() and not A.is_complex()
-                    and not (device_type == "hpu" and _is_gaudi1())):
+            if A.device.type == device_type and takes(A, UPLO, compute_v):
                 return eigh_card(A, UPLO, compute_v)
-            return original(A, UPLO, compute_v)
+            return original(A, UPLO, compute_v) if has_original else NotImplemented
 
         return kernel
 
@@ -276,16 +277,25 @@ def _device_name():
         return None
 
 
-def _ds_route(A, UPLO, compute_v):
-    """The #64 opt-in: float32 Jacobi forward + double-single inverse-iteration refinement
-    of the eigenvectors and their Rayleigh quotients."""
-    from . import ds_eigh
+def _ds_requested(A):
+    return A.dtype == torch.float64 and ds_eigh.ds_enabled()
+
+
+def _card_compute(A, UPLO, compute_v):
+    if not _ds_requested(A):
+        return Eigh.compute(A, UPLO, compute_v)
     from ._dispatch import count
 
     count("eigh_ds")
-    w, V = Eigh.compute(A.float(), UPLO, True)
-    w, V = ds_eigh.ds_refine_vectors(A, w, V)
-    return w, V if compute_v else V.new_empty(0)
+    seed = A.float()
+    w, V = Eigh.compute(seed, UPLO, True)
+    stored = seed if A.device.type == "hpu" else A
+    upper = UPLO.upper() == "U"
+    S = torch.triu(stored) + torch.triu(stored, 1).mT if upper else torch.tril(stored) + torch.tril(stored, -1).mT
+    w, V = ds_eigh.ds_refine_vectors(S, w, V)
+    w, order = internal_sort(w, -1)
+    V = V.gather(-1, order.unsqueeze(-2).expand_as(V)).to(A.dtype) if compute_v else A.new_empty(0)
+    return w.to(A.dtype), V
 
 
 def install_eigh(device_type):
@@ -293,7 +303,7 @@ def install_eigh(device_type):
     hpu-ops' CPU route), parallel Jacobi composites on the CPU stand-in. In traced graphs the
     call decomposes to the ``hpu_ops::eigh_card`` custom op (#83). Returns an undo."""
     from ._dispatch import chain, count, replace_py_kernels
-    from .linalg import _bind, _on_cpu
+    from .linalg import _autograd_fallback, _bind, _on_cpu
 
     op = aten._linalg_eigh.default
     takes = _tpc_takes(device_type)
@@ -302,23 +312,21 @@ def install_eigh(device_type):
         A, UPLO, compute_v = _bind(op, args, kwargs)
         if device_type == "hpu" and _is_gaudi1():
             return op._op_dk(torch._C.DispatchKey.Autograd, *args, **kwargs)
-        if A.dtype == torch.float64 and ds_eigh.ds_enabled():
-            return _ds_route(A, UPLO, compute_v)  # #64 opt-in, ahead of the float64 decline
         if takes(*args, **kwargs):
             count("eigh")
             return eigh_card(A, UPLO, compute_v)  # custom op: dynamo records one opaque node (#83)
+        if device_type == "hpu" and A.dtype == torch.float64:
+            return _autograd_fallback(op, args, kwargs)
         return op._op_dk(torch._C.DispatchKey.Autograd, *args, **kwargs)
 
     def backend_kernel(*args, **kwargs):  # below autograd: inference mode, tracers' decompositions
         A, UPLO, compute_v = _bind(op, args, kwargs)
-        if A.dtype == torch.float64 and ds_eigh.ds_enabled():
-            return _ds_route(A, UPLO, compute_v)
         if takes(*args, **kwargs):
             count("eigh")
-            return Eigh.compute(A, UPLO, compute_v)
+            return eigh_card(A, UPLO, compute_v)
         return _on_cpu(op, args, kwargs)
 
     entries = [(op, "Autograd{}", autograd_kernel), (op, "{}", backend_kernel)]
     return chain([register_paired(device_type, [entries]),
                   replace_py_kernels(op, (torch._C.DispatchKey.CompositeImplicitAutograd,),
-                                     _eigh_traced(device_type))])
+                                     _eigh_traced(device_type, takes))])
