@@ -23,6 +23,11 @@ def _gru_block(steps, hidden, weight_ih, weight_hh, bias_ih, bias_hh):
     return torch.stack(states), hidden
 
 
+def _frozen_gru_block(steps, hidden, *weights):
+    # Dynamo's recompile limit is per frame. Keep frozen lengths out of the training cache.
+    return _gru_block(steps, hidden, *weights)
+
+
 def _lstm_step(input, hidden, cell, *weights):
     next_hidden, next_cell = [], []
     for layer in range(len(weights) // 4):
@@ -130,16 +135,23 @@ def _forward(module, device_type, backend, input, hx=None):
         hidden = hx[0] if hx is not None else input.new_zeros(shape[1:])
         blocks = []
         needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (input, *states, *weights))
-        block_sizes = 8
-        if not needs_grad:
+        if needs_grad:
+            function = _gru_block
+            block_sizes = 8
+        else:
+            function = _frozen_gru_block
+            # A frozen layer and a trainable layer under no_grad can reuse the same graphs.
+            hidden = hidden.detach()
+            weights = tuple(weight.detach() for weight in weights)
             full, tail = divmod(nsteps, 32)
             # Power-of-two tails reuse at most six compiled lengths across changing sequence sizes.
             block_sizes = [32] * full + [width for width in (16, 8, 4, 2, 1) if tail & width]
-        for block in steps.split(block_sizes):
-            # The 1.21.4 recipe cache keys on storage offsets. A 1000-step view created 125 device recipes.
-            block = block.clone(memory_format=torch.contiguous_format)
-            output, hidden = _step(_gru_block, backend, block, hidden, *weights)
-            blocks.append(output)
+        with torch.set_grad_enabled(needs_grad):
+            for block in steps.split(block_sizes):
+                # The 1.21.4 recipe cache keys on storage offsets. A 1000-step view created 125 device recipes.
+                block = block.clone(memory_format=torch.contiguous_format)
+                output, hidden = _step(function, backend, block, hidden, *weights)
+                blocks.append(output)
         sequence = torch.cat(blocks)
         state = torch.stack((hidden,))
     else:
