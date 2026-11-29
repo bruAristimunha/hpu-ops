@@ -178,6 +178,10 @@ def _install(device_type):
     """Every rewrite, for tensors of ``device_type`` (the tests pass "cpu" in the role of "hpu"). Returns an undo.
 
     A fix that raises midway rolls back the fixes already installed, so no partial state leaks."""
+    # Export caches the built-in ATen decompositions on first use. Temporary Python
+    # kernels must not enter that set, which Inductor also uses to register its own ops.
+    if hasattr(torch.export, "default_decompositions"):
+        torch.export.default_decompositions()
     undos = []
     try:
         for fix in FIXES:

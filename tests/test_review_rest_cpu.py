@@ -528,3 +528,19 @@ def test_a_cpu_0d_operand_is_moved_to_the_device_at_the_autograd_key():
     cpu_only = (torch.tensor(0.5), torch.ones(3))
     assert extrema._onto_device(cpu_only) is cpu_only
     assert torch.result_type(*moved[:2]) == torch.result_type(c, d)
+
+
+def test_first_aot_compile_after_install():
+    """Stock Inductor registers clamp.Tensor on a cold import during the first AOT backward."""
+    _run("""
+import torch
+import hpu_ops
+undo = hpu_ops._install("cpu")
+try:
+    f = torch.compile(lambda x: x.sin().sum(), backend="aot_eager", fullgraph=True)
+    x = torch.linspace(-1, 1, 7, requires_grad=True)
+    f(x).backward()
+    torch.testing.assert_close(x.grad, x.detach().cos())
+finally:
+    undo()
+""")
