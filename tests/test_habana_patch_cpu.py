@@ -232,3 +232,44 @@ def test_unfold_decomp_no_grad_and_inference_mode(ctx):
         undo()
     torch.testing.assert_close(got, want, rtol=0, atol=0)
     assert "aten.clone.default" in _op_names(nodes)
+
+
+@pytest.mark.parametrize("dim", [1, -2])
+def test_compiled_channel_glu_matches_eager_inference(dim):
+    model = torch.nn.Sequential(torch.nn.Conv1d(3, 8, 3, padding=1), torch.nn.GLU(dim))
+    x = torch.randn(2, 3, 9)
+    table, nodes = {}, []
+    undo = habana_patch.patch_channel_glu_decomposition(table, device_type="cpu")
+    try:
+        compiled = _compile_with_table(model, table, nodes, dynamic=False, fullgraph=True)
+        with torch.inference_mode():
+            expected, actual = model(x), compiled(x)
+        torch.testing.assert_close(actual, expected)
+        assert actual.is_inference()
+        assert "aten.glu.default" not in _op_names(nodes)
+        assert "aten.sigmoid.default" in _op_names(nodes)
+    finally:
+        undo()
+    assert table == {}
+
+
+def test_channel_glu_decomposition_scope_and_ownership():
+    op = torch.ops.aten.glu.default
+    table = {}
+    undo = habana_patch.patch_channel_glu_decomposition(table, device_type="cpu")
+    decompose = table[op]
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        x = torch.randn(3, 8, 9).to(dtype).transpose(0, 2)
+        torch.testing.assert_close(decompose(x, -2), op(x, -2))
+    for x, dim in [(torch.randn(4, 8), 1), (torch.randn(2, 8, 4), -1), (torch.randn(2, 7, 4), 1),
+                   (torch.empty(2, 8, 4, device="meta"), 1), (torch.randn(2, 8, 4).double(), 1)]:
+        assert decompose(x, dim) is NotImplemented
+    second_undo = habana_patch.patch_channel_glu_decomposition(table, device_type="cpu")
+    second_undo()
+    assert table[op] is decompose
+    foreign = table[op] = lambda x, dim=-1: x
+    undo()
+    undo()
+    assert table[op] is foreign
+    habana_patch.patch_channel_glu_decomposition(table, device_type="cpu")()
+    assert table[op] is foreign
