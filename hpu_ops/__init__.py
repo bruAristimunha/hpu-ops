@@ -154,7 +154,7 @@ __all__ = ["enable", "materialize", "segmented", "compile", "compile_children", 
 BROKEN_PASSES = ("pass_remove_unnecessary_bmm_view", "pass_batch_as_strided_groups", "pass_weight_permutation")
 FIXES = (upsample.install_linear, upsample.install_linear_forward, upsample.install_nearest, conv.install,
          conv.install_weight_grad, conv.install_large_kernel, composite.install_glu, composite.install_renorm,
-         composite.install_embedding, composite.install_roll, composite.install_sdpa, composite.install_addmm, composite.install_mm, composite.install_unique, composite.install_one_hot, composite.install_unfold,
+         composite.install_embedding, composite.install_roll, composite.install_circular_height, composite.install_sdpa, composite.install_addmm, composite.install_mm, composite.install_unique, composite.install_one_hot, composite.install_unfold,
          composite.install_unfold_backward, composite.install_max_pool1d, composite.install_scatter_bool, composite.install_gather, composite.install_standard_gamma, norm.install_group_norm,
 
          norm.install_instance_norm, dynshape.install_expand,
@@ -281,10 +281,11 @@ def _enable():
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
             undo = chain([undo, habana_patch.patch_unfold_backward()])
+            undo = chain([undo, habana_patch.patch_diagonal_backward()])
             undo = chain([undo, habana_patch.patch_seanet_backward()])
             undo = chain([undo, habana_patch.patch_channel_glu_decomposition()])
             undo = chain([undo, habana_patch.patch_float64_tangents()])
-            undo = chain([undo, habana_patch.patch_bf16_tanh_gelu()])
+            undo = chain([undo, habana_patch.patch_tanh_gelu()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
             elif vendor_fused_attention:

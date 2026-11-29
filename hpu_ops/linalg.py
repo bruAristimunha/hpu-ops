@@ -594,10 +594,16 @@ def tri_inverse(T, upper, unitriangular=False):
     n = T.shape[-1]
     m = 1 << (n - 1).bit_length()  # pad to a power of two
     L = torch.tril(T, -1 if unitriangular else 0)
-    L = F.pad(L, (0, m - n, 0, m - n))
-    ones = torch.ones(m, dtype=T.dtype, device=T.device)
-    # unit diagonal where implied or padded
-    L = L + torch.diag_embed(ones if unitriangular else F.pad(ones[:n] * 0, (0, m - n), value=1.0))
+    # constant_pad_nd on rank-three matrices fails in dynamic Gaudi graphs.
+    # Extend L with an identity block before merging the inverse blocks.
+    if m > n:
+        right = L.new_zeros((*L.shape[:-1], m - n))
+        L = torch.cat((L, right), dim=-1)
+        bottom = L.new_zeros((*L.shape[:-2], m - n, m))
+        L = torch.cat((L, bottom), dim=-2)
+    diagonal = (torch.ones(m, dtype=T.dtype, device=T.device) if unitriangular else
+                (torch.arange(m, device=T.device) >= n).to(T.dtype))
+    L = L + torch.diag_embed(diagonal)
     # [..., m, 1, 1]: inverses of the 1x1 diagonal blocks
     X = (1.0 / torch.diagonal(L, dim1=-2, dim2=-1)).unsqueeze(-1).unsqueeze(-1)
     s = 1
@@ -856,14 +862,15 @@ class Cholesky(torch.autograd.Function):
         # reach the backend through ATen's autograd kernel with tracked tensors, and .out
         # forbids those. The .out overload is not overridden here, so it reaches ATen.
         with torch._C._AutoDispatchBelowADInplaceOrView(), torch.autocast(A.device.type, enabled=False):
-            if A.dim() == 3 and A.shape[0] == A.shape[-1]:
-                A = A.unsqueeze(1)
-                out = torch.empty_like(A)
-                aten.linalg_cholesky.out(A, upper=upper, out=out)
-                return out.squeeze(1)
-            out = torch.empty_like(A)
-            aten.linalg_cholesky.out(A, upper=upper, out=out)
-            return out
+            insert_batch = A.dim() == 3 and A.shape[0] == A.shape[-1]
+            matrix = A.unsqueeze(1) if insert_batch else A
+            # Habana always factors the lower triangle. The lazy bridge writes its
+            # .out result in row-major order even if the caller supplies other strides.
+            matrix = matrix.mT.contiguous() if upper else matrix
+            lower = torch.empty_like(matrix, memory_format=torch.contiguous_format)
+            aten.linalg_cholesky.out(matrix, out=lower)
+            factor = lower.mT if upper else lower.mT.clone(memory_format=torch.contiguous_format).mT
+            return factor.squeeze(1) if insert_batch else factor
 
     @staticmethod
     def forward(ctx, A, upper=False):
@@ -901,10 +908,19 @@ class _TracedCholesky(torch.autograd.Function):
 
     @staticmethod
     def forward(op, A, upper=False):
-        if A.dim() == 3 and A.shape[0] == A.shape[-1]:
-            # in the graph itself, so Habana's recipe compiler sees the 4-D factorization
-            return _below_autograd(op, A.unsqueeze(1), upper=upper).squeeze(1)
-        return _below_autograd(op, A, upper=upper)
+        insert_batch = A.dim() == 3 and A.shape[0] == A.shape[-1]
+        matrix = A.unsqueeze(1) if insert_batch else A
+        if A.dtype == torch.float32 and A.dim() >= 2 and A.shape[-2] == A.shape[-1]:
+            # Bridge 1.21.4 returns a row-major factor from compiled cholesky_ex even though
+            # AOT declares it column-major. The explicit row-major copy gives ATen and the
+            # bridge the same layout for saved batch views. The final transposition returns
+            # the requested triangle with ATen's public column-major strides.
+            matrix = matrix.mT.contiguous() if upper else matrix
+            lower = _below_autograd(op, matrix, upper=False).clone(memory_format=torch.contiguous_format)
+            factor = lower.mT if upper else lower.mT.clone(memory_format=torch.contiguous_format).mT
+        else:
+            factor = _below_autograd(op, matrix, upper=upper)
+        return factor.squeeze(1) if insert_batch else factor
 
     @staticmethod
     def setup_context(ctx, inputs, output):

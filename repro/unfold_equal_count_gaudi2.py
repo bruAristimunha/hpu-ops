@@ -2,8 +2,9 @@
 
     PT_HPU_LAZY_MODE=0 python repro/unfold_equal_count_gaudi2.py
     PT_HPU_LAZY_MODE=0 python repro/unfold_equal_count_gaudi2.py --hpu-ops
+    ENABLE_EXPERIMENTAL_FLAGS=true ENABLE_STRIDED_OP_DECODING=false PT_HPU_LAZY_MODE=0 python repro/unfold_equal_count_gaudi2.py
 
-The two modes run in separate processes. The AXON fixture takes five windows of width 200
+Run each configuration in a fresh process. The AXON fixture takes five windows of width 200
 at stride 180. Its compiled input gradient uses an unfolded integer range under the native
 backend. A returned view is also compared by scalar access and by a bulk eager read.
 """

@@ -337,6 +337,40 @@ def patch_unfold_backward(table=None, device_type="hpu"):
     return _once(undo)
 
 
+def patch_diagonal_backward(table=None, device_type="hpu"):
+    """Materialize the adjoint of a trailing square diagonal on Gaudi2 bridge 1.21.4."""
+    if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
+        return _once(lambda: None)
+    if table is None:
+        table = _backend_decompositions()
+    op = torch.ops.aten.diagonal_backward.default
+    if table is None or op in table:
+        return _once(lambda: None)
+
+    def diagonal_backward(grad_output, input_sizes, offset, dim1, dim2):
+        rank = len(input_sizes)
+        if (grad_output.device.type != device_type or grad_output.layout != torch.strided
+                or grad_output.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+                or rank < 2 or dim1 not in (-2, rank - 2) or dim2 not in (-1, rank - 1)
+                or not static(offset, *input_sizes, *grad_output.shape) or offset != 0
+                or input_sizes[-2] != input_sizes[-1] or tuple(grad_output.shape) != tuple(input_sizes[:-1])
+                or not tpc._gaudi2()):
+            return NotImplemented
+        # Native diagonal_backward can corrupt the preceding layers' gradients during
+        # compiled covariance normalization. Selection keeps off-diagonal elements zero.
+        count("diagonal_backward_compile")
+        mask = torch.eye(input_sizes[-1], dtype=torch.bool, device=grad_output.device)
+        return torch.where(mask, grad_output.unsqueeze(-1), 0)
+
+    table[op] = diagonal_backward
+
+    def undo():
+        if table.get(op) is diagonal_backward:
+            del table[op]
+
+    return _once(undo)
+
+
 def patch_channel_glu_decomposition(table=None, device_type="hpu"):
     """Fill Habana's missing channel GLU decomposition for compiled inference on Conv1d outputs."""
     from .composite import glu
@@ -364,8 +398,8 @@ def patch_channel_glu_decomposition(table=None, device_type="hpu"):
     return _once(undo)
 
 
-def patch_bf16_tanh_gelu(table=None, device_type="hpu"):
-    """Trace compiled BF16 tanh GELU on Gaudi2 1.21.4 through its more accurate float32 kernel."""
+def patch_tanh_gelu(table=None, device_type="hpu", dtypes=(torch.float16, torch.bfloat16)):
+    """Trace 16-bit tanh GELU and its backward into float32 device recipes on Gaudi2 1.21.4."""
     if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
         return _once(lambda: None)
     if table is None:
@@ -376,19 +410,19 @@ def patch_bf16_tanh_gelu(table=None, device_type="hpu"):
         return _once(lambda: None)
 
     def takes(input, approximate):
-        return (approximate == "tanh" and input.dtype == torch.bfloat16 and input.device.type == device_type
+        return (approximate == "tanh" and input.dtype in dtypes and input.device.type == device_type
                 and input.layout == torch.strided and tpc._gaudi2())
 
     def gelu(input, *, approximate="none"):
         if not takes(input, approximate):
             return NotImplemented
-        count("gelu_tanh_bf16")
+        count("gelu_tanh_fp16" if input.dtype == torch.float16 else "gelu_tanh_bf16")
         return forward(input.float(), approximate=approximate).to(input.dtype)
 
     def gelu_backward(grad_output, input, *, approximate="none"):
-        if grad_output.dtype != torch.bfloat16 or not takes(input, approximate):
+        if grad_output.dtype != input.dtype or grad_output.layout != torch.strided or not takes(input, approximate):
             return NotImplemented
-        count("gelu_tanh_bf16_backward")
+        count("gelu_tanh_fp16_backward" if input.dtype == torch.float16 else "gelu_tanh_bf16_backward")
         return backward(grad_output.float(), input.float(), approximate=approximate).to(input.dtype)
 
     replacements = {forward: gelu, backward: gelu_backward}
@@ -400,6 +434,11 @@ def patch_bf16_tanh_gelu(table=None, device_type="hpu"):
                 del table[op]
 
     return _once(undo)
+
+
+def patch_bf16_tanh_gelu(table=None, device_type="hpu"):
+    """Install only the compiled bfloat16 tanh GELU path."""
+    return patch_tanh_gelu(table, device_type, dtypes=(torch.bfloat16,))
 
 
 def _activated_pad_grad(node):
