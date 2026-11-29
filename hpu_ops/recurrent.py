@@ -129,7 +129,13 @@ def _forward(module, device_type, backend, input, hx=None):
     if gru:
         hidden = hx[0] if hx is not None else input.new_zeros(shape[1:])
         blocks = []
-        for block in steps.split(8):
+        needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (input, *states, *weights))
+        block_sizes = 8
+        if not needs_grad:
+            full, tail = divmod(nsteps, 32)
+            # Power-of-two tails reuse at most six compiled lengths across changing sequence sizes.
+            block_sizes = [32] * full + [width for width in (16, 8, 4, 2, 1) if tail & width]
+        for block in steps.split(block_sizes):
             # The 1.21.4 recipe cache keys on storage offsets. A 1000-step view created 125 device recipes.
             block = block.clone(memory_format=torch.contiguous_format)
             output, hidden = _step(_gru_block, backend, block, hidden, *weights)

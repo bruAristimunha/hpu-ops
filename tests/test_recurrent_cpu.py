@@ -59,6 +59,28 @@ def test_recurrent_outputs_gradients_and_strides(kind, batch_first):
     assert module.state_dict().keys() == original.state_dict().keys()
 
 
+@pytest.mark.parametrize("grad_source", ["frozen", "no_grad", "input", "state", "weights"])
+def test_gru_uses_longer_blocks_only_when_gradients_are_unneeded(monkeypatch, grad_source):
+    torch.manual_seed(19)
+    native = nn.GRU(1, 5, batch_first=True).requires_grad_(grad_source in ("no_grad", "weights"))
+    optimized = recurrent.compile_modules(copy.deepcopy(native), "cpu", "aot_eager")
+    x = torch.randn(2, 95, 1, requires_grad=grad_source == "input")
+    hx = torch.randn(1, 2, 5, requires_grad=grad_source == "state")
+    blocks = []
+
+    def run(steps, *inputs):
+        blocks.append(steps.size(0))
+        return recurrent._gru_block(steps, *inputs)
+
+    monkeypatch.setattr(recurrent, "_compiled", lambda function, backend: run)
+    with torch.set_grad_enabled(grad_source != "no_grad"):
+        actual = optimized(x, hx)
+        expected = native(x, hx)
+    want_blocks = [32, 32, 16, 8, 4, 2, 1] if grad_source in ("frozen", "no_grad") else [8] * 11 + [7]
+    assert blocks == want_blocks
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=3e-6)
+
+
 @pytest.mark.parametrize("kind", ["gru", "lstm"])
 def test_recurrent_uses_current_weights_and_survives_copy_and_save(kind):
     original, x, _ = fixture(kind)

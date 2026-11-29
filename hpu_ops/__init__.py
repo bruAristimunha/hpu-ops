@@ -445,9 +445,10 @@ def compile_children(model, example_input=None, device="hpu", depth=1, match=Non
 def compile_recurrent(model):
     """Compile dense float32 recurrent steps in place on eager Gaudi and return the model.
 
-    A one-layer GRU with one input feature runs in blocks of eight timesteps. A two-layer LSTM
-    runs both layers of a single timestep together. Both forms use biases, one direction and
-    zero dropout. The model can be passed to torch.compile after this call.
+    A one-layer GRU with one input feature uses blocks of up to eight timesteps when recording
+    gradients through the layer and up to 32 timesteps when it needs no gradients. A two-layer
+    LSTM runs both layers of a single timestep together. Both forms use biases, one direction
+    and zero dropout. The model can be passed to torch.compile after this call.
     """
     enable()
     if not _STATE.get("undo") or _lazy():
