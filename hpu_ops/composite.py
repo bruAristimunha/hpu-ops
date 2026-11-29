@@ -309,7 +309,7 @@ def _sdpa_softmax(scores):
 
 
 def _sdpa_scores(q, k, query_scale, root_scale):
-    if _SDPA_SOFTMAX_BRIDGE and q.dtype == torch.float32 and q.ndim == k.ndim == 4:
+    if _SDPA_SOFTMAX_BRIDGE and q.dtype in (torch.float32, torch.float16, torch.bfloat16) and q.ndim == k.ndim == 4:
         from . import tpc
 
         if tpc._gaudi2() and (torch.compiler.is_compiling() or tracing(q, k)):

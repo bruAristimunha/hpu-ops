@@ -44,3 +44,30 @@ def test_math_attention_in_a_single_compiled_graph(monkeypatch, scale):
         torch.testing.assert_close(evaluate(fn), expected)
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_reduced_score_arithmetic_preserves_dtype_and_derivatives(monkeypatch, dtype):
+    generator = torch.Generator().manual_seed(723)
+    q, k = [torch.randn(2, 3, 7, 4, generator=generator).to(dtype).requires_grad_() for _ in range(2)]
+    scale = 0.5
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+
+    def evaluate(fn):
+        scores = fn(q, k)
+        return scores, *torch.autograd.grad(scores, (q, k), torch.ones_like(scores))
+
+    def package(q, k):
+        return composite._sdpa_scores(q, k, scale, scale)
+
+    def native(q, k):
+        return (q * scale) @ (k.transpose(-2, -1) * scale)
+
+    torch._dynamo.reset()
+    try:
+        actual = evaluate(torch.compile(package, backend="aot_eager", fullgraph=True))
+        torch.testing.assert_close(actual, evaluate(native))
+        assert all(item.dtype == dtype for item in actual)
+    finally:
+        torch._dynamo.reset()
