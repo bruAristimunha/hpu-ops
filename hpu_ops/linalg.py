@@ -522,12 +522,18 @@ def _out_on_cpu_body(op, args, kwargs, outs):
     return values[0] if len(values) == 1 else values
 
 
-def _traced_with_grad(args, kwargs):
-    """Whether a declined call is being traced (compile, AOT, make_fx) with its autograd recorded: grad mode on, a
-    real floating tensor argument that requires grad, all on one device, and at most ``vmap`` on the functorch stack
-    (``fwAD`` is supported via ``_Traced*.jvp``)."""
+def _use_traced_function(op, args, kwargs):
+    """Use the differentiable traced implementation for a real floating call on one device.
+
+    Cholesky also needs its traced forward for detached inputs and inside no_grad. On bridge
+    1.21.4 the Autograd fallback re-enters the installed kernel while Dynamo infers the shape.
+    Other operations need the wrapper only when autograd records a derivative.
+    """
     tensors = [x for x in pytree.tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
-    if not tensors or not torch.is_grad_enabled() or not any(t.requires_grad for t in tensors):
+    if not tensors:
+        return False
+    recording_grad = torch.is_grad_enabled() and any(t.requires_grad for t in tensors)
+    if not recording_grad and op is not aten.linalg_cholesky.default:
         return False
     stack = torch._C._functorch.get_interpreter_stack() or ()
     vmap_type = torch._C._functorch.TransformType.Vmap
@@ -564,7 +570,7 @@ def _kernels(device_type, op, name, function, takes, backend=True, traced=None):
         if takes(*args, **kwargs):
             count(name)
             return function.apply(*_bind(op, args, kwargs))
-        if traced is not None and _traced_with_grad(args, kwargs):
+        if traced is not None and _use_traced_function(op, args, kwargs):
             return traced.apply(op, *_bind(op, args, kwargs))
         return _autograd_fallback(op, args, kwargs)
 
@@ -918,13 +924,13 @@ class _TracedCholesky(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, _op, gA, _gupper=None):
         if gA is None:
-            return None, None, None
+            return None
         L, = ctx.saved_for_forward
         # dA = dL L^T + L dL^T (lower; upper by transposition), so with S = L^-1 gA L^-T
         # (symmetric), dL = L Y with Y + Y^T = S: Y is S's lower triangle, diagonal halved
         if ctx.upper:
-            return None, _cholesky_jvp(L.mT, gA).mT, None
-        return None, _cholesky_jvp(L, gA), None
+            return _cholesky_jvp(L.mT, gA).mT
+        return _cholesky_jvp(L, gA)
 
 
 def install_cholesky(device_type):

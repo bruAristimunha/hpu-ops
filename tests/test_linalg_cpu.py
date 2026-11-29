@@ -146,6 +146,55 @@ def test_cholesky_compiled_batch_equals_dim_matches_torch():
     assert "aten.unsqueeze.default" in ops(nodes), ops(nodes)  # the rank guard is in the graph
 
 
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_traced_cholesky_jvp_without_reverse_grad(upper):
+    a = spd(n=5, dtype=torch.float64)
+    h = torch.randn_like(a)
+    tangent = h + h.mT
+    with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+        x = torch.autograd.forward_ad.make_dual(a, tangent)
+        want = torch.autograd.forward_ad.unpack_dual(torch.linalg.cholesky(x, upper=upper))
+        got = torch.autograd.forward_ad.unpack_dual(linalg._TracedCholesky.apply(
+            torch.ops.aten.linalg_cholesky.default, x, upper))
+    torch.testing.assert_close(got.primal, want.primal)
+    torch.testing.assert_close(got.tangent, want.tangent)
+
+
+@pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)])
+@pytest.mark.parametrize("upper", [False, True])
+def test_compiled_cholesky_for_detached_running_statistics(monkeypatch, shape, upper):
+    # Emulate the Gaudi trace decision on CPU. Catch the invalid redispatch before
+    # the 1.21.4 HPU dispatcher can re-enter the same Python Autograd kernel.
+    decline = linalg._decline_traced
+    monkeypatch.setattr(linalg, "_decline_traced", lambda device, takes: decline("hpu", takes))
+    fallback = linalg._autograd_fallback
+
+    def checked_fallback(op, args, kwargs):
+        if op is torch.ops.aten.linalg_cholesky.default and linalg._tracing(args[0]):
+            raise AssertionError("traced Cholesky called the replaced Autograd kernel")
+        return fallback(op, args, kwargs)
+
+    monkeypatch.setattr(linalg, "_autograd_fallback", checked_fallback)
+
+    def update(a):
+        with torch.no_grad():
+            running = torch.linalg.cholesky(a.detach(), upper=upper)
+        return torch.linalg.cholesky(a, upper=upper) + running
+
+    x = spd(*shape[:-2], n=shape[-1], dtype=torch.float32).requires_grad_()
+    weights = torch.randn_like(x)
+    expected = update(x)
+    gradient = torch.autograd.grad(expected, x, weights)[0]
+    nodes = []
+    with cpu_as_hpu(linalg.install_cholesky):
+        output = compiled(update, nodes)(x)
+        actual = torch.autograd.grad(output, x, weights)[0]
+    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(actual, gradient)
+    assert nodes
+
+
 def test_cholesky_unaffected_shapes_match_torch():
     # the wrapper takes every call its gate accepts (its Autograd fallback would loop on
     # this op); forward is ATen's .out and the backward the explicit formula, so
