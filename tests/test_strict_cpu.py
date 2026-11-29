@@ -184,6 +184,24 @@ def test_host_sync_and_copy_of_device_tensors(monkeypatch):
             bool(x.sum() > 0)
 
 
+@pytest.mark.parametrize("per_op", [False, True])
+def test_checked_solve_records_one_host_read(per_op):
+    from test_cpu import cpu_as_hpu
+
+    A = torch.eye(3).repeat(2, 1, 1)
+    B = torch.ones(2, 3, 1)
+    singular = torch.zeros_like(A)
+    with cpu_as_hpu(linalg.install_solve), hpu_ops.strict("report", per_op=per_op, watch_cpu_ops=False):
+        result, _ = torch.linalg.solve_ex(A, B, check_errors=True)
+        _, info = torch.linalg.solve_ex(singular, B)
+        with pytest.raises(torch.linalg.LinAlgError, match="singular"):
+            torch.linalg.solve_ex(singular, B, check_errors=True)
+
+    torch.testing.assert_close(result, B)
+    assert (info > 0).all()
+    assert [r[:4] for r in hpu_ops.strict_report()] == [("host sync", "torch.linalg.solve_ex", "(2,) int32 cpu", 2)]
+
+
 def test_complex64_small_matmul(monkeypatch):
     monkeypatch.setattr(_strict, "_is_hpu", lambda t: True)
     z = torch.randn(2, 3, 3, dtype=torch.complex64)
