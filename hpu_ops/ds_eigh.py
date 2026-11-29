@@ -4,10 +4,10 @@ The eigensolver starts from float32 Jacobi vectors. It computes the residual and
 Rayleigh quotients with pairs of float32 values. Gaudi2 rounds both returned
 tensors to float32 precision even though their PyTorch dtype is float64.
 """
+import functools
 import os
 
 import torch
-
 
 # One float32 tensor of all pairwise products occupies at most 4 MiB.
 _MAX_TREE_ELEMENTS = 1 << 20
@@ -133,7 +133,7 @@ def ds_sqrt(ah, al):
     return y, torch.zeros_like(y)
 
 
-def ds_refine_vectors(A, w, V):
+def _refine_vectors(A, w, V):
     """Refine the Jacobi vectors using their projected residual and return DS Rayleigh quotients."""
     if A.numel() == 0:
         return w.double(), V
@@ -160,5 +160,23 @@ def ds_refine_vectors(A, w, V):
     return _rayleigh(ah, al, V) * scale.squeeze(-1), V
 
 
+@functools.cache
+def _compiled_refinement():
+    # Importing hpu-ops also works before the HPU backend is registered and on CPU-only builds.
+    return torch.compile(_refine_vectors, backend="hpu_backend", dynamic=False)
+
+
+def ds_refine_vectors(A, w, V):
+    """Refine the Jacobi vectors and Rayleigh quotients, optionally fusing the bounded tree on eager HPU."""
+    if A.device.type == "hpu" and os.environ.get("HPU_OPS_EIGH_DS") == "fused":
+        from . import tpc
+
+        # Above the tree limit the streaming matrix product loops over the contraction dimension.
+        # Tracing that path would expand each slice of the product into the compiled graph.
+        if 0 < A.numel() * A.shape[-1] <= _MAX_TREE_ELEMENTS and not tpc.lazy_mode():
+            return _compiled_refinement()(A, w, V)
+    return _refine_vectors(A, w, V)
+
+
 def ds_enabled():
-    return os.environ.get("HPU_OPS_EIGH_DS") == "1"
+    return os.environ.get("HPU_OPS_EIGH_DS") in ("1", "fused")

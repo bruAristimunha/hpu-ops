@@ -45,6 +45,8 @@ eigenvalue sorts keep Gaudi's sort, so SPD steps are unchanged.
 
 Gaudi2 stores float64 as float32 when a tensor is copied to it: `1 + 2**-40` comes back as `1`. No result computed on the card can be float64-exact. For float64 linalg, hpu-ops computes on the CPU, over the values the card holds, and warns once per op (hpu-ops#16). The kernels above take float32 only.
 
+`HPU_OPS_EIGH_DS=1` runs float64 `torch.linalg.eigh` and `eigvalsh` on Gaudi2 with compensated float32 arithmetic. For repeated matrix shapes, `HPU_OPS_EIGH_DS=fused` compiles the refinement in eager bridge mode. The first call for each shape pays a compilation cost. Both settings use the same unfused arithmetic in lazy mode and when a batched matrix product exceeds the 1,048,576-element tree limit.
+
 What the card holds (`tests/probe_float64.py`, bridge 1.21.4, eager and lazy):
 
 - A float64 HPU tensor reports 8 bytes per element and allocates them, but its data is float32: viewed as `int32` on the card, the words are the float32 bit patterns of the values, packed 4 bytes apart. Random float64 data comes back equal to its float32 rounding (no bit of 4096 kept). Values out of the float32 range become `inf` / `0` in eager mode and raise in lazy mode. float64 arithmetic on the card is float32 arithmetic (`(1 + 2**-40) - 1 == 0`).
