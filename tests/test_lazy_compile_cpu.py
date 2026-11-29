@@ -219,6 +219,30 @@ def test_enable_handles_compile_in_lazy_mode_only(backend, stub_gaudi, lazy):
     assert backend
 
 
+@pytest.mark.parametrize("native_fused", [True, False])
+def test_enable_observes_vendor_attention_before_the_plugin_registers_it(stub_gaudi, monkeypatch, native_fused):
+    registered = native_fused
+
+    def install(device_type):
+        nonlocal registered
+        registered = True
+
+        def undo():
+            nonlocal registered
+            registered = native_fused
+        return undo
+
+    monkeypatch.setattr(hpu_ops, "_attention_fused", lambda: registered)
+    monkeypatch.setattr(hpu_ops, "_install", install)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hpu_ops.enable()
+    assert registered and hpu_ops._STATE["vendor_fused_attention"] is native_fused
+    assert any(str(w.message) == hpu_ops.ATTENTION_HINT for w in caught) is (not native_fused)
+    hpu_ops._STATE["undo"]()
+    assert registered is native_fused and "vendor_fused_attention" not in hpu_ops._STATE
+
+
 def test_enable_in_raise_mode_raises(backend, stub_gaudi, raise_mode):
     hpu_ops.enable()
     with pytest.raises(RuntimeError, match="PT_HPU_LAZY_MODE=0"):
