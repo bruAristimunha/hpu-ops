@@ -1,0 +1,131 @@
+"""Opt-in recurrent blocks through public nn.GRU and nn.LSTM calls on a CPU standing in for Gaudi."""
+import copy
+import io
+
+import pytest
+import torch
+from torch import nn
+
+import hpu_ops
+from hpu_ops import recurrent
+
+
+def fixture(kind, batch_first=True):
+    torch.manual_seed(41)
+    if kind == "gru":
+        module = nn.GRU(1, 5, batch_first=batch_first)
+        x = torch.randn(3, 11, 2)[..., ::2]
+        state = (torch.randn(1, 3, 5),)
+    else:
+        module = nn.LSTM(4, 5, 2, batch_first=batch_first)
+        x = torch.randn(3, 1, 8)[..., ::2]
+        state = (torch.randn(2, 3, 5), torch.randn(2, 3, 5))
+    return module, (x if batch_first else x.transpose(0, 1)), state
+
+
+def outputs(module, x, state):
+    y, h = module(x, state[0] if type(module) is nn.GRU else state)
+    return (y, h) if type(module) is nn.GRU else (y, *h)
+
+
+def train(module, x, state):
+    x, *state = [v.detach().requires_grad_() for v in (x, *state)]
+    result = outputs(module, x, state)
+    inputs = (x, *state, *module.parameters())
+    loss = sum(t.square().sum() for t in result)
+    grad = torch.autograd.grad(loss, inputs, create_graph=True)
+    higher = torch.autograd.grad(sum(g.square().sum() for g in grad), inputs, retain_graph=True)
+    again = torch.autograd.grad(loss, inputs, retain_graph=True)
+    repeated = torch.autograd.grad(loss, inputs)
+    return result, grad, higher, again, repeated
+
+
+@pytest.mark.parametrize("kind", ["gru", "lstm"])
+@pytest.mark.parametrize("batch_first", [True, False])
+def test_recurrent_outputs_gradients_and_strides(kind, batch_first):
+    original, x, h = fixture(kind, batch_first)
+    module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
+    expected, actual = train(original, x, h), train(module, x, h)
+    for group, ref in zip(actual, expected):
+        for got, want in zip(group, ref):
+            torch.testing.assert_close(got, want, rtol=2e-5, atol=3e-6)
+    for got, want in zip(actual[0], expected[0]):
+        assert got.stride() == want.stride()
+    assert module.state_dict().keys() == original.state_dict().keys()
+
+
+@pytest.mark.parametrize("kind", ["gru", "lstm"])
+def test_recurrent_uses_current_weights_and_survives_copy_and_save(kind):
+    original, x, _ = fixture(kind)
+    module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
+    first_forward = module.forward
+    assert recurrent.compile_modules(module, "cpu", "aot_eager").forward is first_forward
+    for candidate in (module, copy.deepcopy(module)):
+        buf = io.BytesIO()
+        torch.save(candidate, buf)
+        buf.seek(0)
+        restored = torch.load(buf, weights_only=False)
+        with torch.no_grad():
+            restored.weight_ih_l0.add_(1)
+            ref = copy.deepcopy(original)
+            ref.load_state_dict(restored.state_dict())
+            torch.testing.assert_close(restored(x)[0], ref(x)[0])
+            torch.testing.assert_close(module(x)[0], original(x)[0])
+
+
+@pytest.mark.parametrize("kind", ["gru", "lstm"])
+def test_recurrent_preserves_native_forward_ad_and_unsupported_calls(monkeypatch, kind):
+    original, x, _ = fixture(kind)
+    module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
+
+    def unexpected(*args):
+        raise AssertionError("a native recurrent call reached the compiled block")
+
+    monkeypatch.setattr(recurrent, "_compiled", unexpected)
+    tangent = torch.ones_like(x)
+    for got, want in zip(torch.func.jvp(lambda v: module(v)[0], (x,), (tangent,)),
+                         torch.func.jvp(lambda v: original(v)[0], (x,), (tangent,))):
+        torch.testing.assert_close(got, want)
+    with torch.inference_mode():
+        torch.testing.assert_close(module(x)[0], original(x)[0])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        torch.testing.assert_close(module(x)[0], original(x)[0])
+    other_length = x[:, :1] if kind == "gru" else x.expand(-1, 3, -1)
+    torch.testing.assert_close(module(other_length)[0], original(other_length)[0])
+    with pytest.raises(RuntimeError):
+        module(x[..., :0])
+    # An unbatched input, a packed sequence and a later dtype change all use nn.RNNBase's own dispatch.
+    torch.testing.assert_close(module(x[0])[0], original(x[0])[0])
+    packed = nn.utils.rnn.pack_padded_sequence(x, [x.size(1)] * x.size(0), batch_first=True)
+    torch.testing.assert_close(module(packed)[0].data, original(packed)[0].data)
+    torch.testing.assert_close(module.double()(x.double())[0], original.double()(x.double())[0])
+
+
+def test_recurrent_only_changes_selected_stock_forwards():
+    small = nn.GRU(3, 4, batch_first=True)
+    projected = nn.LSTM(4, 6, 2, proj_size=3, batch_first=True)
+    custom = nn.GRU(1, 4, batch_first=True)
+    custom.forward = lambda x: x + 1
+    shared = nn.GRU(1, 4, batch_first=True)
+    modules = nn.ModuleList([small, projected, custom, shared, shared])
+    original = custom.forward
+    assert recurrent.compile_modules(modules, "cpu", "aot_eager") is modules
+    assert "forward" not in vars(small) and "forward" not in vars(projected)
+    assert custom.forward is original and modules[3] is modules[4]
+    assert "forward" in vars(shared)
+
+
+def test_public_recurrent_is_a_noop_without_a_gaudi_bridge(monkeypatch):
+    monkeypatch.setattr(hpu_ops, "enable", lambda: None)
+    monkeypatch.setattr(hpu_ops, "_STATE", {})
+    module = nn.GRU(1, 4)
+    assert hpu_ops.compile_recurrent(module) is module and "forward" not in vars(module)
+
+
+def test_shared_weights_keep_their_partial_derivatives():
+    original, x, h = fixture("lstm")
+    original.weight_ih_l1 = original.weight_hh_l1
+    module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
+    expected, actual = train(original, x, h), train(module, x, h)
+    for got, want in zip(actual[2], expected[2]):
+        torch.testing.assert_close(got, want, rtol=2e-5, atol=3e-6)
