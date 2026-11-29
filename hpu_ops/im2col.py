@@ -111,11 +111,9 @@ def _tracing(t):
     return _dispatch.tracing(t)
 
 
-def _fresh(res, src):
-    """``res`` as a tensor of its own, as ATen's im2col and col2im return: the fast path's reshapes can be views of
-    ``src``."""
-    res = res.contiguous()
-    return res.clone() if torch._C._is_alias_of(res, src) else res
+def _transpose_patches(x, shape):
+    """Materialize the patch order once, including when a singleton dimension makes the transpose contiguous."""
+    return x.transpose(2, 3).clone(memory_format=torch.contiguous_format).view(shape)
 
 
 def _flat_indices(height, width, kh, kw, dh, dw, ph, pw, sh, sw, device, tracing):
@@ -155,12 +153,12 @@ def im2col(self, kernel_size, dilation, padding, stride):
                 oh = height // kh
                 if height > oh * kh:
                     x = x[:, :, : oh * kh, :]
-                res = x.reshape(batch, channels, oh, kh).transpose(2, 3).reshape(batch, channels * kh, oh)
+                res = _transpose_patches(x.reshape(batch, channels, oh, kh), (batch, channels * kh, oh))
             else:
                 ow = width // kw
                 if width > ow * kw:
                     x = x[:, :, :, : ow * kw]
-                res = x.reshape(batch, channels, ow, kw).transpose(2, 3).reshape(batch, channels * kw, ow)
+                res = _transpose_patches(x.reshape(batch, channels, ow, kw), (batch, channels * kw, ow))
         else:
             dh, dw = dilation
             ph, pw = padding
@@ -171,7 +169,6 @@ def im2col(self, kernel_size, dilation, padding, stride):
             res = xp.reshape(batch * channels, hp * wp).index_select(1, idx).reshape(
                 batch, channels * kh * kw, oh * ow
             )
-    res = _fresh(res, self)
     return res.squeeze(0) if self.ndim == 3 else res
 
 
@@ -189,12 +186,12 @@ def col2im(self, output_size, kernel_size, dilation, padding, stride):
         if _is_4d_non_overlap(height, width, kernel_size, dilation, padding, stride):
             if width == 1 and kw == 1:
                 oh = height // kh
-                out = x.reshape(batch, channels, kh, oh).transpose(2, 3).reshape(batch, channels, oh * kh, 1)
+                out = _transpose_patches(x.reshape(batch, channels, kh, oh), (batch, channels, oh * kh, 1))
                 if height > oh * kh:
                     out = F.pad(out, (0, 0, 0, height - oh * kh))
             else:
                 ow = width // kw
-                out = x.reshape(batch, channels, kw, ow).transpose(2, 3).reshape(batch, channels, 1, ow * kw)
+                out = _transpose_patches(x.reshape(batch, channels, kw, ow), (batch, channels, 1, ow * kw))
                 if width > ow * kw:
                     out = F.pad(out, (0, width - ow * kw, 0, 0))
         else:
@@ -212,8 +209,7 @@ def col2im(self, output_size, kernel_size, dilation, padding, stride):
                 acc = src.new_zeros((batch * channels, hp * wp)).index_add(1, idx, src)
             out = acc.reshape(batch, channels, hp, wp)
             if ph or pw:
-                out = out[:, :, ph : height + ph, pw : width + pw]  # a crop of the padded sum: copied below
-    out = _fresh(out, self)
+                out = out[:, :, ph : height + ph, pw : width + pw].clone(memory_format=torch.contiguous_format)
     return out.squeeze(0) if self.ndim == 2 else out
 
 

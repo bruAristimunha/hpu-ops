@@ -13,6 +13,39 @@ aten = torch.ops.aten
 # ---- G7: im2col / col2im backend override & _tracing
 
 
+@pytest.mark.parametrize(("shape", "kernel", "padding", "stride"), [
+    ((1, 2, 8, 1), (1, 1), (0, 0), (1, 1)),
+    ((2, 1, 1, 7), (1, 3), (0, 0), (1, 3)),
+    ((1, 1, 4, 3), (2, 2), (1, 0), (1, 1)),
+])
+def test_direct_patches_are_fresh_contiguous_in_a_full_graph(shape, kernel, padding, stride):
+    spatial = shape[-2:]
+    dilation = (1, 1)
+
+    def patches(x):
+        cols = im2col.im2col(x, kernel, dilation, padding, stride)
+        image = im2col.col2im(cols, spatial, kernel, dilation, padding, stride)
+        return cols, image
+
+    x = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape).requires_grad_()
+    reference_cols = F.unfold(x, kernel, padding=padding, stride=stride)
+    reference_image = F.fold(reference_cols, spatial, kernel, padding=padding, stride=stride)
+    torch._dynamo.reset()
+    try:
+        cols, image = torch.compile(patches, backend="aot_eager", fullgraph=True)(x)
+        for result, reference in ((cols, reference_cols), (image, reference_image)):
+            torch.testing.assert_close(result, reference)
+            assert result.is_contiguous() and result.storage_offset() == 0
+            assert result.untyped_storage().nbytes() == result.numel() * result.element_size()
+        assert not torch._C._is_alias_of(cols, x)
+        assert not torch._C._is_alias_of(image, cols)
+        got, = torch.autograd.grad(image.sum() + cols.sum(), x)
+        want, = torch.autograd.grad(reference_image.sum() + reference_cols.sum(), x)
+        torch.testing.assert_close(got, want)
+    finally:
+        torch._dynamo.reset()
+
+
 def test_im2col_install_hpu_registers_and_undoes_backend_keys():
     ops_all = ("aten::im2col", "aten::im2col.out", "aten::col2im", "aten::col2im.out")
     ops_autograd = ("aten::im2col", "aten::col2im")
