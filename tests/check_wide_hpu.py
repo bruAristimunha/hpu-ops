@@ -35,6 +35,27 @@ def caught(fn):
 
 
 hpu_ops.enable()
+if not LAZY:
+    values = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    device_values = values.to(hpu)
+    for non_blocking in (False, True):
+        for dst_kind in ("row", "transposed", "gapped"):
+            owner = torch.empty(30, pin_memory=non_blocking).fill_(-1)
+            expected_owner = owner.clone()
+
+            def destination(t):
+                if dst_kind == "gapped":
+                    return t[3:27:2].view(2, 2, 3)
+                dense = t[:12].view(2, 2, 3)
+                return dense.transpose(0, 1) if dst_kind == "transposed" else dense
+
+            dst = destination(owner)
+            position = dst.stride(), dst.storage_offset()
+            destination(expected_owner).copy_(values)
+            assert dst.copy_(device_values, non_blocking=non_blocking) is dst
+            sync()
+            assert (dst.stride(), dst.storage_offset()) == position
+            torch.testing.assert_close(owner, expected_owner, rtol=0, atol=0)
 print(f"{MODE}: copy_ kernel at HPU: {torch._C._dispatch_dump_table('aten::copy_').splitlines()[0][:110]}",
       flush=True)
 for name, fn in [("int64 2**40 .to(hpu)", lambda: torch.tensor([2 ** 40 + 1, 3]).to(hpu)),

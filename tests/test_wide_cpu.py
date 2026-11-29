@@ -275,3 +275,29 @@ def test_readable_high_rank_offset_copy_uses_two_physical_dimensions():
         got = wide.readable_offset_view(t)
     assert cloned == [(2, 256)] and got.storage_offset() == 0
     torch.testing.assert_close(got, t, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["row", "permuted", "strided", "offset", "channels_last", "empty"])
+def test_copy_to_host_view_preserves_layout_guards_and_broadcast(kind):
+    if kind == "channels_last":
+        parent = torch.empty((2, 3, 4, 5), memory_format=torch.channels_last).fill_(-7.)
+        dst = parent
+    else:
+        parent = torch.full((5, 7, 3), -7.)
+        views = {"row": parent, "permuted": parent.permute(2, 0, 1), "strided": parent[1::2, ::2],
+                 "offset": parent[1:4], "empty": parent[:0]}
+        dst = views[kind]
+    src = torch.arange(dst.shape[-1], dtype=torch.float64)
+    expected_parent = parent.clone(memory_format=torch.preserve_format)
+    expected = expected_parent.as_strided(dst.shape, dst.stride(), dst.storage_offset())
+    expected.copy_(src)
+    strides, offset = dst.stride(), dst.storage_offset()
+    result = wide._copy_to_host_view(dst, src, True)
+    assert result is dst and dst.stride() == strides and dst.storage_offset() == offset
+    torch.testing.assert_close(parent, expected_parent, rtol=0, atol=0)
+
+
+def test_copy_to_host_view_rejects_overlapping_destination():
+    t = torch.zeros(1, 4).expand(3, 4)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        wide._copy_to_host_view(t, torch.ones_like(t), False)

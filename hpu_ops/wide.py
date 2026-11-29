@@ -131,6 +131,22 @@ def _copy_offset_view(dst, src):
     return dst
 
 
+def _copy_to_host_view(dst, src, non_blocking):
+    native = torch.ops.aten.copy_.default._op_dk
+    key = DispatchKey.CompositeExplicitAutograd
+    if dst.storage_offset() == 0:
+        # A dense permutation can receive one DMA in its physical order.
+        order = sorted(range(dst.ndim), key=dst.stride().__getitem__, reverse=True)
+        target = dst.permute(order)
+        if target.is_contiguous():
+            native(key, target, src.expand_as(dst).permute(order), non_blocking)
+            return dst
+    # The bridge writes a flat span and can reset the destination offset.
+    # Complete the D2H before the CPU scatter reads the packed values.
+    packed = src.to(device="cpu", memory_format=torch.contiguous_format)
+    return native(key, dst, packed, False)
+
+
 def install_copy_checks(device_type):
     """The int64 and float64 checks at ``copy_`` to ``device_type`` where the device has no ``copy_`` kernel of its
     own (Habana's eager mode). Returns an undo. A Python kernel cannot take named tensors (torch raises "Named tensors
@@ -141,6 +157,11 @@ def install_copy_checks(device_type):
         return lambda: None
 
     def kernel(self, src, non_blocking=False):
+        if (self.device.type == "cpu" and isinstance(src, torch.Tensor)
+                and src.device.type == device_type and src.device != self.device
+                and _plain(self) and _plain(src)
+                and (self.shape != src.shape or not self.is_contiguous() or self.storage_offset() != 0)):
+            return _copy_to_host_view(self, src, non_blocking)
         if self.device.type == device_type and (self.dtype is torch.int64 or self.dtype is torch.float64):
             copy_checks(self, src, device_type)
             if (self.dtype == torch.float64 and isinstance(src, torch.Tensor) and src.dtype == self.dtype
