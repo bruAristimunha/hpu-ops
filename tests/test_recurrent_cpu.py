@@ -87,27 +87,29 @@ def test_recurrent_preserves_native_forward_ad_and_unsupported_calls(monkeypatch
         raise AssertionError("a native recurrent call reached the compiled block")
 
     monkeypatch.setattr(recurrent, "_compiled", unexpected)
+    def check_native(call):
+        # oneDNN's LSTM JVP and bfloat16 primitives vary across CPU builds.
+        try:
+            expected = call(original)
+        except RuntimeError as original_error:
+            with pytest.raises(type(original_error)) as delegated:
+                call(module)
+            assert str(delegated.value) == str(original_error)
+        else:
+            torch.testing.assert_close(call(module), expected)
+
     tangent = torch.ones_like(x)
+
     def jvp(model):
         return torch.func.jvp(lambda v: model(v)[0], (x,), (tangent,))
 
-    try:
-        expected = jvp(original)
-    except NotImplementedError as original_error:
-        # PyTorch's CPU oneDNN LSTM has no forward-mode derivative on these builds.
-        with pytest.raises(NotImplementedError) as delegated:
-            jvp(module)
-        assert str(delegated.value) == str(original_error)
-        with torch.backends.mkldnn.flags(enabled=False):
-            expected, actual = jvp(original), jvp(module)
-    else:
-        actual = jvp(module)
-    for got, want in zip(actual, expected):
-        torch.testing.assert_close(got, want)
+    check_native(jvp)
+    with torch.backends.mkldnn.flags(enabled=False):
+        torch.testing.assert_close(jvp(module), jvp(original))
     with torch.inference_mode():
         torch.testing.assert_close(module(x)[0], original(x)[0])
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        torch.testing.assert_close(module(x)[0], original(x)[0])
+        check_native(lambda model: model(x)[0])
     other_length = x[:, :1] if kind == "gru" else x.expand(-1, 3, -1)
     torch.testing.assert_close(module(other_length)[0], original(other_length)[0])
     with pytest.raises(RuntimeError):
