@@ -266,6 +266,7 @@ static bool registered_complex = [] {
 static bool registered = [] {
   habana::custom_op::registerUserCustomOp("linalg_tpc::gj_large", "gj_large_f32_gaudi2", large_meta, nullptr);
   habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_eigh", "jacobi_eigh_f32_gaudi2", eigh_meta, nullptr);
+  habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_eigh_fused", "jacobi_eigh_fused_f32_gaudi2", eigh_meta, nullptr);
   habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_big", "jacobi_big_f32_gaudi2", big_meta, nullptr);
   habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_big_refine", "jacobi_big_refine_f32_gaudi2", big_meta,
                                           nullptr);
@@ -483,6 +484,12 @@ std::tuple<at::Tensor, at::Tensor> jacobi_eigh(at::Tensor a) {
   auto out = desc.execute(inputs);
   return {out[0], out[1]};
 }
+std::tuple<at::Tensor, at::Tensor> jacobi_eigh_fused(at::Tensor a) {
+  std::vector<c10::IValue> inputs{a};
+  auto desc = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("linalg_tpc::jacobi_eigh_fused");
+  auto out = desc.execute(inputs);
+  return {out[0], out[1]};
+}
 static at::Tensor run_tri_solve(const char* op_name, at::Tensor a, at::Tensor b) {
   std::vector<c10::IValue> inputs{a, b};
   auto desc = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(op_name);
@@ -534,6 +541,7 @@ TORCH_LIBRARY(linalg_tpc, m) {
   m.def("lu_perm(Tensor p) -> Tensor");
   m.def("lu_solve(Tensor lu, Tensor p, Tensor b) -> Tensor");
   m.def("jacobi_eigh(Tensor a) -> (Tensor, Tensor)");
+  m.def("jacobi_eigh_fused(Tensor a) -> (Tensor, Tensor)");
   m.def("tri_solve_lower(Tensor a, Tensor b) -> Tensor");
   m.def("tri_solve_upper(Tensor a, Tensor b) -> Tensor");
   m.def("tri_solve_lower_unit(Tensor a, Tensor b) -> Tensor");
@@ -574,6 +582,7 @@ TORCH_LIBRARY_IMPL(linalg_tpc, HPU, m) {
   m.impl("lu_perm", lu_perm);
   m.impl("lu_solve", lu_solve);
   m.impl("jacobi_eigh", jacobi_eigh);
+  m.impl("jacobi_eigh_fused", jacobi_eigh_fused);
   m.impl("tri_solve_lower", tri_solve_lower);
   m.impl("tri_solve_upper", tri_solve_upper);
   m.impl("tri_solve_lower_unit", tri_solve_lower_unit);
@@ -671,9 +680,11 @@ TORCH_LIBRARY_IMPL(linalg_tpc, Meta, m) {
   m.impl("lu_solve", [](at::Tensor lu, at::Tensor p, at::Tensor b) {
     return b.new_empty(b.sizes());
   });
-  m.impl("jacobi_eigh", [](at::Tensor a) {
+  auto eigh_outputs = [](at::Tensor a) {
     return std::make_tuple(a.new_empty({a.size(0), a.size(1)}), a.new_empty(a.sizes()));
-  });
+  };
+  m.impl("jacobi_eigh", eigh_outputs);
+  m.impl("jacobi_eigh_fused", eigh_outputs);
   m.impl("tri_solve_lower", tri_meta_tensor);
   m.impl("tri_solve_upper", tri_meta_tensor);
   m.impl("tri_solve_lower_unit", tri_meta_tensor);
@@ -952,6 +963,7 @@ static bool registered_eigh = [] {
   std::vector<habana::custom_op::OutputDesc> out{{0, c10::ScalarType::Float, wshape},
                                                  {1, c10::ScalarType::Float, xshape_a}};
   REGISTER_CUSTOM_OP_ATTRIBUTES("linalg_tpc::jacobi_eigh", "jacobi_eigh_f32_gaudi2", in, out, nullptr);
+  REGISTER_CUSTOM_OP_ATTRIBUTES("linalg_tpc::jacobi_eigh_fused", "jacobi_eigh_fused_f32_gaudi2", in, out, nullptr);
   return true;
 }();
 static bool registered_tri = [] {
@@ -1165,6 +1177,12 @@ std::tuple<at::Tensor, at::Tensor> jacobi_eigh(at::Tensor a) {
   auto out = op.execute(inputs);
   return {out[0], out[1]};
 }
+std::tuple<at::Tensor, at::Tensor> jacobi_eigh_fused(at::Tensor a) {
+  auto op = habana::custom_op::HabanaCustomOpDescriptor::getCustomOpDescriptor("linalg_tpc::jacobi_eigh_fused");
+  std::vector<c10::IValue> inputs{a};
+  auto out = op.execute(inputs);
+  return {out[0], out[1]};
+}
 static at::Tensor run_tri_solve(const char* op_name, at::Tensor a, at::Tensor b) {
   auto op = habana::custom_op::HabanaCustomOpDescriptor::getCustomOpDescriptor(op_name);
   std::vector<c10::IValue> inputs{a, b};
@@ -1215,6 +1233,7 @@ TORCH_LIBRARY(linalg_tpc, m) {
   m.def("lu_perm(Tensor p) -> Tensor");
   m.def("lu_solve(Tensor lu, Tensor p, Tensor b) -> Tensor");
   m.def("jacobi_eigh(Tensor a) -> (Tensor, Tensor)");
+  m.def("jacobi_eigh_fused(Tensor a) -> (Tensor, Tensor)");
   m.def("tri_solve_lower(Tensor a, Tensor b) -> Tensor");
   m.def("tri_solve_upper(Tensor a, Tensor b) -> Tensor");
   m.def("tri_solve_lower_unit(Tensor a, Tensor b) -> Tensor");
@@ -1255,6 +1274,7 @@ TORCH_LIBRARY_IMPL(linalg_tpc, HPU, m) {
   m.impl("lu_perm", lu_perm);
   m.impl("lu_solve", lu_solve);
   m.impl("jacobi_eigh", jacobi_eigh);
+  m.impl("jacobi_eigh_fused", jacobi_eigh_fused);
   m.impl("tri_solve_lower", tri_solve_lower);
   m.impl("tri_solve_upper", tri_solve_upper);
   m.impl("tri_solve_lower_unit", tri_solve_lower_unit);
@@ -1600,6 +1620,12 @@ def _big_op(refine=False):
     """``torch.ops.linalg_tpc.jacobi_big`` (``_refine``: the short pass), built on first use."""
     _load()
     return torch.ops.linalg_tpc.jacobi_big_refine if refine else torch.ops.linalg_tpc.jacobi_big
+
+
+def _eigh_fused_op():
+    """Both Jacobi passes in one large-batch Gaudi2 launch."""
+    _load()
+    return torch.ops.linalg_tpc.jacobi_eigh_fused
 
 
 def _eigh_refine_op():
@@ -2045,8 +2071,13 @@ def eigh(A, upper):
     # a fresh tensor, never a view of the caller's input: views break lazy mode
     S = torch.triu(A) + torch.triu(A, 1).mT if upper else torch.tril(A) + torch.tril(A, -1).mT
     S_flat = S.reshape(-1, n, n).to(torch.float32).contiguous()
-    _, Vt1 = _call(_eigh_op(), S_flat)
-    W, Vt = _call(_eigh_refine_op(), S_flat, Vt1)
+    if 8 <= n <= 16 and S_flat.size(0) >= 128:
+        # Four matrices fit in one Gaudi2 vector. Their coarse eigenvectors stay in
+        # vector local memory for refinement, avoiding a second launch and an HBM round trip.
+        W, Vt = _call(_eigh_fused_op(), S_flat)
+    else:
+        _, Vt1 = _call(_eigh_op(), S_flat)
+        W, Vt = _call(_eigh_refine_op(), S_flat, Vt1)
     w, order = _sort(W)
     V = Vt.gather(-2, order[..., :, None].expand_as(Vt)).mT
     return w.reshape(*batch, n), V.reshape(*batch, n, n)
