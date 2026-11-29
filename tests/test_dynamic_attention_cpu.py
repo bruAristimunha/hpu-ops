@@ -22,12 +22,27 @@ class SplitAttention(nn.Module):
         return torch.nn.functional.scaled_dot_product_attention(x, x, x)
 
 
+class MixedMasks(nn.Module):
+    def __init__(self, fused_calls):
+        super().__init__()
+        self.bias = nn.Parameter(torch.zeros(5, 5))
+        self.fused_calls = fused_calls
+
+    def forward(self, x):
+        x = torch.nn.functional.scaled_dot_product_attention(x, x, x, attn_mask=self.bias)
+        for _ in range(self.fused_calls):
+            x = torch.nn.functional.scaled_dot_product_attention(x, x, x, attn_mask=self.bias.detach())
+        return x
+
+
 @pytest.mark.parametrize("layers,grad,override,selected", [
     (1, True, True, False),
     (2, True, True, True),
     (2, False, True, False),
     (2, True, False, False),
     ("split", True, True, False),
+    ("one_fused", True, True, False),
+    ("two_fused", True, True, True),
 ])
 def test_dynamic_training_recipe_scope(monkeypatch, layers, grad, override, selected):
     captures = []
@@ -41,7 +56,12 @@ def test_dynamic_training_recipe_scope(monkeypatch, layers, grad, override, sele
     monkeypatch.setattr(registry, "lookup_backend", lambda name: record if name == "hpu_backend" else native_lookup(name))
     torch._dynamo.reset()
     try:
-        model = SplitAttention() if layers == "split" else nn.Sequential(*(Attention() for _ in range(layers)))
+        if layers == "split":
+            model = SplitAttention()
+        elif layers in ("one_fused", "two_fused"):
+            model = MixedMasks(1 if layers == "one_fused" else 2)
+        else:
+            model = nn.Sequential(*(Attention() for _ in range(layers)))
         backend = partial(habana_patch._compile_dynamic_graph, device_type="cpu")
         compiled = torch.compile(model, backend=backend, dynamic=None)
         with torch.set_grad_enabled(grad):

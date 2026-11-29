@@ -32,7 +32,7 @@ from collections import defaultdict
 import torch
 import torch.utils._pytree as pytree
 
-from . import tpc
+from . import composite, tpc
 from ._dispatch import _STATE, _once, count, static
 
 _PATCHED = False
@@ -83,6 +83,9 @@ def _has_repeated_dynamic_sdpa_backward(graph, device_type):
     found = False
     for node in graph.nodes:
         if node.op == "call_function" and node.target in _SDPA:
+            mask = _example_value(node.args[3] if len(node.args) > 3 else node.kwargs.get("attn_mask"))
+            if composite._learned_sdpa_mask(mask, device_type):
+                continue  # AOTAutograd traces this call through ATen's math implementation.
             query = _example_value(node.args[0] if node.args else node.kwargs.get("query"))
             result = _example_value(node)
             if (isinstance(result, torch.Tensor) and result.requires_grad and isinstance(query, torch.Tensor)
