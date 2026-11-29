@@ -908,6 +908,44 @@ def test_sdpa_mask_broadcast_matches_native_transforms(transform):
         torch._dynamo.reset()
 
 
+@pytest.mark.parametrize("mode", ["eager", "lazy", "compiled"])
+def test_sdpa_gaudi2_all_masked_rows_keep_finite_gradients(monkeypatch, mode):
+    from hpu_ops import tpc
+
+    q, k, v = [torch.randn(2, 3, n, d, requires_grad=True) for n, d in ((3, 4), (5, 4), (5, 6))]
+    mask = torch.tensor([[False] * 5, [True, False, True, False, True], [True] * 5])
+    grad = torch.randn(2, 3, 3, 6)
+
+    def evaluate(fn):
+        out = fn(q, k, v, mask)
+        return (out, *torch.autograd.grad(out, (q, k, v), grad))
+
+    want = evaluate(composite.sdpa_math)
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: mode == "lazy")
+    torch._dynamo.reset()
+    try:
+        fn = (torch.compile(composite.sdpa_math, backend="aot_eager") if mode == "compiled"
+              else composite.sdpa_math)
+        got = evaluate(fn)
+        torch.testing.assert_close(got, want)
+        assert not got[0][:, :, 0].any() and not got[1][:, :, 0].any()
+    finally:
+        torch._dynamo.reset()
+
+
+def test_sdpa_row_guard_preserves_genuine_nans(monkeypatch):
+    from hpu_ops import tpc
+
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: True)
+    scores = torch.tensor([[-torch.inf, -torch.inf], [-torch.inf, torch.nan], [1., 2.]])
+    torch.testing.assert_close(composite._sdpa_softmax(scores), torch.ops.aten._safe_softmax(scores, -1),
+                               equal_nan=True)
+
+
 def test_sdpa_math_invalid_dtypes_keep_native_errors():
     x = torch.randn(2, 3, 4)
     mask = torch.ones(3, 3, dtype=torch.float64)

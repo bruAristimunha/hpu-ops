@@ -257,6 +257,22 @@ def install_roll(device_type):
         op, "roll_zero", roll_unshifted, _roll_takes, DispatchKey.Autograd))])
 
 
+_SDPA_SOFTMAX_BRIDGE = torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4"
+
+
+def _sdpa_softmax(scores):
+    if _SDPA_SOFTMAX_BRIDGE:
+        from . import tpc
+
+        if tpc._gaudi2() and (tpc.lazy_mode() or tracing(scores)):
+            # This bridge can return NaNs for an all-minus-infinity row while compiling or in lazy mode.
+            # A finite softmax input keeps backward finite. Only all-masked rows become zero.
+            masked_rows = scores.isneginf().all(-1, keepdim=True)
+            weights = torch.softmax(torch.where(masked_rows, 0.0, scores), -1)
+            return torch.where(masked_rows, 0.0, weights)
+    return aten._safe_softmax.default(scores, -1)
+
+
 def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
               enable_gqa=False):
     """``scaled_dot_product_attention`` as matmul/softmax/matmul (torch's math decomposition),
@@ -287,7 +303,7 @@ def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
                     raise RuntimeError(f"output with shape {list(scores.shape)} doesn't match the broadcast shape "
                                        f"{list(broadcast_shape)}")
             scores = scores + mask
-        weights = aten._safe_softmax.default(scores, -1)
+        weights = _sdpa_softmax(scores)
         if dropout_p:
             # Habana's lazy SDPA segfaults with dropout (TransformerEncoderLayer in train
             # mode); the math path drops on the softmax weights, as ATen does
