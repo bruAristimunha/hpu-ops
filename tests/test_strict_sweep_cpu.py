@@ -127,3 +127,79 @@ def test_inventory_attributes_eager_checks_and_compiled_warmup():
     entry = collect(results)["bridge fallback", "test"]
     assert entry["models"]["compile"] == {"A"} and entry["models"]["eager"] == {"A"}
     assert entry["per_step"] == {"eager": [1]}
+
+
+def test_model_parity_executes_a_graph_for_each_model(monkeypatch):
+    from test_adversarial_h_cpu import _import_gaudi_script
+
+    parity = _import_gaudi_script("model_parity", monkeypatch)
+    monkeypatch.setattr(parity, "HPU", torch.device("cpu"))
+    monkeypatch.setattr(parity, "sync", lambda: None)
+    submitted, executions = Counter(), Counter()
+    bridge = ModuleType("habana_frameworks.torch.dynamo.compile_backend")
+    recipes = SimpleNamespace(graph_launch=lambda: None)
+    bridge._recipe_compiler_C = recipes
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+
+    class CPURecipe(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            recipes.graph_launch()
+            ctx.backward_recipe = name != "eager_backward"
+            return x
+
+        @staticmethod
+        def backward(ctx, grad):
+            if ctx.backward_recipe:
+                recipes.graph_launch()
+            return grad
+
+    def backend(graph, inputs):
+        submitted[name] += 1
+
+        def run(*args):
+            executions[name] += 1
+            output = graph(*args)
+            if name == "eager_graph":
+                return output
+            return tuple(CPURecipe.apply(t) for t in output)
+
+        return run
+
+    backend._tags = ()  # Dynamo lists registered backends by these tags.
+    monkeypatch.setitem(registry._BACKENDS, "hpu_backend", None)
+    monkeypatch.setitem(registry._COMPILER_FNS, "hpu_backend", backend)
+    sizes = {"small": 2, "medium": 3, "large": 5, "disabled": 7, "eager_graph": 9, "eager_backward": 11}
+
+    class Model(torch.nn.Module):
+        def __init__(self, width):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(width, 2))
+
+        def forward(self, xb):
+            return xb @ self.weight
+
+    def make(name, ctx, device):
+        model = Model(sizes[name])
+        if name == "disabled":
+            model.forward = torch.compiler.disable(model.forward)
+        return model, torch.ones(32, sizes[name]), 0
+
+    monkeypatch.setattr(parity, "make", make)
+    ctx = SimpleNamespace(nb=1, y=torch.zeros(32, dtype=torch.long))
+    rows = {}
+    torch.compiler.reset()
+    try:
+        with torch._dynamo.config.patch(cache_size_limit=2, accumulated_cache_size_limit=2):
+            for name in sizes:
+                rows[name] = parity.part_compile(name, ctx)
+    finally:
+        torch.compiler.reset()
+
+    observed = {name: (row["status"], executions[name]) for name, row in rows.items()}
+    assert observed == {"small": ("ok", 1), "medium": ("ok", 1), "large": ("ok", 1), "disabled": ("fail", 0),
+                        "eager_graph": ("fail", 1), "eager_backward": ("fail", 1)}
+    for name in sizes:
+        assert rows[name]["dynamo_graphs"] == {"captured": submitted[name], "executed": executions[name]}
+        assert rows[name]["recipe_launches"] == {"forward": int(name not in ("disabled", "eager_graph")),
+                                                 "backward": int(name in ("small", "medium", "large"))}
