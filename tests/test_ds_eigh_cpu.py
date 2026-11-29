@@ -77,6 +77,29 @@ def test_ds_matmul_bounds_tree_storage_and_preserves_cancellation(monkeypatch, l
     torch.testing.assert_close(hi.double() + lo.double(), torch.full((2, 3, 2), 2., dtype=a.dtype), rtol=0, atol=0)
 
 
+def test_float32_seed_avoids_the_gaudi_contiguous_offset_cast():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Casts(TorchDispatchMode):
+        def __init__(self):
+            self.inputs = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._to_copy.default:
+                x = args[0]
+                self.inputs.append((x.numel(), x.is_contiguous(), x.storage_offset()))
+            return func(*args, **(kwargs or {}))
+
+    base = torch.arange(48, dtype=torch.float64).reshape(12, 2, 2)
+    for view, cast_elements in ((base[:1], 4), (base[3:4], 8), (base[3:4].mT, 4), (base.flatten()[1:2], 2)):
+        with Casts() as casts:
+            actual = eigh._float32_seed(view)
+        assert len(casts.inputs) == 1
+        count, contiguous, offset = casts.inputs[0]
+        assert count == cast_elements and (offset == 0 or not contiguous)
+        torch.testing.assert_close(actual, view.float(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("uplo", ["l", "U"])
 @pytest.mark.parametrize("compile_step", [False, True])
 def test_ds_eigh_dispatch_preserves_triangle_dtype_and_derivative(monkeypatch, uplo, compile_step):
@@ -171,3 +194,26 @@ def test_dynamic_batch_preserves_compiled_eigh(monkeypatch):
         for batch in (x, x[:2]):
             torch.testing.assert_close(run(batch), torch.ones_like(batch[..., 0]))
     assert "hpu_ops.eigh_card.default" in ops(nodes)
+
+
+@pytest.mark.parametrize("vectors", [True, False])
+def test_ds_eigh_flattens_multiple_batch_axes_before_refining(monkeypatch, vectors):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    batch = (2, 1, 2, 1, 2, 1)
+    roots = torch.arange(1, 1 + 3 * 8, dtype=torch.float64).reshape(*batch, 3)
+    x = torch.diag_embed(roots)
+    inputs = []
+    solve = eigh.Eigh.compute
+
+    def record(matrices, triangle, compute_v):
+        inputs.append(matrices.shape)
+        return solve(matrices, triangle, compute_v)
+
+    monkeypatch.setattr(eigh.Eigh, "compute", record)
+    w, v = eigh.eigh_card(x, "L", vectors)
+    assert inputs == [(8, 3, 3)]
+    torch.testing.assert_close(w, roots, rtol=0, atol=0)
+    if vectors:
+        torch.testing.assert_close((v * w.unsqueeze(-2)) @ v.mT, x, rtol=0, atol=0)
+    else:
+        assert v.shape == (0,)

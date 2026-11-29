@@ -1,17 +1,13 @@
 """Checks for the 8-byte dtypes at the copy to the card, eager mode (Gaudi2, bridge 1.21.4; README, "float64").
 
-Neither bug can be fixed from the dispatcher at a cost a model would accept; both give wrong values without an error,
-so the copy that puts such data on the card warns once (``repro/float64_storage_offset_eager.py``,
-``repro/probe_offset8.py``, ``repro/probe_f64_int64.py``):
+Both bridge defects can give wrong values without an error. The first host-to-card copy warns
+(``repro/float64_storage_offset_eager.py``, ``repro/probe_offset8.py``, ``repro/probe_f64_int64.py``).
 
-- float64. The card holds float32 values in an 8-byte-per-element allocation. In eager mode every op on a
-  *contiguous* float64 view with a storage offset (``x[1:]``, ``x[i]``, ``narrow``, ``split``, ``unbind``,
-  ``as_strided`` with an offset) reads and writes at twice the offset: ``h[1:] + 0`` of ``[1, ..., 6]`` gives
-  ``[3, 4, 5, 6, 0]``, ``h[1:4].copy_(v)`` writes elements 2 to 4, the gradient of a slice is zeros, ``clone`` and
-  ``copy_`` read wrong too. Non-contiguous views (``x[:, 1:]``, ``x[1::2]``, a transposed row), ``.cpu()``, lazy mode
-  and the other dtypes (int64 included) are right. A fix would have to give every op on such a view a copy made
-  through a strided read, and route every in-place write back the same way; at view creation a copy breaks view
-  semantics. float64 on the card is float32 anyway: hpu-ops warns and the README says to keep float64 on the CPU.
+- float64. The card holds float32 values in an 8-byte-per-element allocation. Some eager kernels read or write a
+  contiguous float64 view at twice its storage offset. On the bare bridge, ``h[1:] + 0`` on ``[1, ..., 6]`` gives
+  ``[3, 4, 5, 6, 0]``, and a copy into ``h[1:4]`` writes positions 2 to 4. Noncontiguous views and copies to CPU
+  read the selected values correctly. The eager copy hook scatters independent same-device float64 sources into
+  offset destinations. This places slice, select, and as_strided gradients in the parent tensor.
 - int64. Eager kernels compute in 32 bits: arithmetic, ``sum`` / ``cumsum`` / ``max``, ``sort``, ``where``,
   ``index_select``, shifts, ``>`` read the low 32 bits of each value (``(2**40 + 1) + 1`` gives 2). Copies, ``clone``,
   views, ``cat``, ``==`` and ``.float()`` keep all 64 bits. Lazy mode raises at the copy instead ("Error when
@@ -39,9 +35,9 @@ _WARNED = set()
 _SCAN = threading.local()  # per thread: another thread's scan is not this thread's own nested copy
 
 FLOAT64_WARNING = (
-    "A float64 tensor was copied to the HPU. On Gaudi2 (bridge 1.21.4) it holds float32 values, and in eager mode an "
-    "op on a contiguous float64 view with a storage offset (x[1:], x[i], narrow, split, unbind) reads and writes at "
-    "twice the offset: wrong values and gradients without an error. Keep float64 work on the CPU, or use float32 "
+    "A float64 tensor was copied to the HPU. On Gaudi2 (bridge 1.21.4) it holds float32 values, and some eager kernels "
+    "access a contiguous float64 view with a storage offset (x[1:], x[i], narrow, split, unbind) at "
+    "twice the offset, which can give wrong values and gradients. Keep float64 work on the CPU, or use float32 "
     "(lazy mode reads such views right). See hpu-ops' README, \"float64\".")
 INT64_WARNING = (
     "An int64 tensor with values in [{lo}, {hi}], outside the int32 range, was copied to the HPU. Gaudi2 (bridge "
@@ -110,6 +106,25 @@ def copy_checks(self, src, device_type):
         _warn_once("float64", FLOAT64_WARNING)
 
 
+def _copy_offset_view(dst, src):
+    """Write a contiguous float64 slice through its offset-free parent without touching neighboring values."""
+    offset = dst.storage_offset()
+    values = src.expand_as(dst).reshape(-1)
+    second = torch.ones(1, device=dst.device, dtype=torch.long)
+    start = 0
+    while start < dst.numel():
+        # The first row begins at storage index zero. The disjoint second row is the requested
+        # write, even when the view starts far into its allocation. Each pass can double in size.
+        width = min(dst.numel() - start, offset + start)
+        rows = dst.as_strided((2, width), (offset + start, 1), 0)
+        part = values.narrow(0, start, width).unsqueeze(0)
+        if part.is_contiguous() and part.storage_offset():
+            part = part.expand(2, width).contiguous()[:1]
+        rows.index_copy_(0, second, part)
+        start += width
+    return dst
+
+
 def install_copy_checks(device_type):
     """The int64 and float64 checks at ``copy_`` to ``device_type`` where the device has no ``copy_`` kernel of its
     own (Habana's eager mode). Returns an undo. A Python kernel cannot take named tensors (torch raises "Named tensors
@@ -122,6 +137,11 @@ def install_copy_checks(device_type):
     def kernel(self, src, non_blocking=False):
         if self.device.type == device_type and (self.dtype is torch.int64 or self.dtype is torch.float64):
             copy_checks(self, src, device_type)
+            if (self.dtype == torch.float64 and isinstance(src, torch.Tensor) and src.dtype == self.dtype
+                    and src.device == self.device and _plain(self) and _plain(src)
+                    and self.is_contiguous() and self.storage_offset() != 0 and self.numel() != 0
+                    and not torch._C._overlaps(self, src)):
+                return _copy_offset_view(self, src)
         return op._op_dk(DispatchKey.CompositeExplicitAutograd, self, src, non_blocking)
 
     return register_kernels(device_type, [(op, "{}", kernel)])

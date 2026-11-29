@@ -171,3 +171,77 @@ def test_rereview_float_sources_copied_into_int64_are_scanned(monkeypatch):
             torch.empty(2, dtype=torch.long).copy_(torch.tensor([1.5, 3e9]))
         out = torch.empty(3, dtype=torch.long).copy_(torch.tensor([1.9, -2.9, float("nan")]))
     assert out[:2].tolist() == [1, -2]
+
+
+@pytest.mark.parametrize("src_kind", ["contiguous", "offset", "strided", "broadcast", "singleton"])
+def test_offset_copy_writes_only_the_view_and_preserves_float64(src_kind):
+    size = 1 if src_kind == "singleton" else 6
+    dest = torch.full((5, size), -1., dtype=torch.float64)
+    source = torch.arange(2 * size + 2, dtype=torch.float64) + 2**-40
+    src = {"contiguous": source[:size], "offset": source[1:1 + size], "strided": source[1:1 + 2 * size:2],
+           "broadcast": source[1:2], "singleton": source[1:2]}[src_kind]
+    expect = dest.clone()
+    expect[2].copy_(src)
+    with cpu_as_hpu(wide.install_copy_checks), pytest.warns(UserWarning, match="twice the offset"):
+        view = dest[2]
+        assert view.copy_(src) is view
+    torch.testing.assert_close(dest, expect, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("offset,count", [(1, 17), (5, 6), (4096, 4)])
+def test_offset_copy_bounds_scatter_and_keeps_double_values(monkeypatch, offset, count):
+    data = torch.full((offset + count + 2,), -2., dtype=torch.float64)
+    source = (torch.arange(count + 2, dtype=data.dtype) + 2**-40)[1:1 + count]
+    expect = data.clone()
+    expect[offset:offset + count] = source
+    rows = []
+    original = torch.Tensor.index_copy_
+
+    def record(self, dim, index, src):
+        rows.append((self.shape, self.stride(), self.storage_offset(), index.tolist()))
+        return original(self, dim, index, src)
+
+    monkeypatch.setattr(torch.Tensor, "index_copy_", record)
+    wide._copy_offset_view(data[offset:offset + count], source)
+    assert rows and sum(shape[1] for shape, _, _, _ in rows) == count
+    assert all(shape[0] == 2 and stride[0] >= shape[1] and pos == 0 and index == [1]
+               for shape, stride, pos, index in rows)
+    torch.testing.assert_close(data, expect, rtol=0, atol=0)
+
+
+def test_offset_copy_retains_overlap_and_broadcast_errors(monkeypatch):
+    x = torch.arange(12, dtype=torch.float64)
+    written = []
+    original = wide._copy_offset_view
+
+    def record(dst, src):
+        written.append(dst.storage_offset())
+        return original(dst, src)
+
+    monkeypatch.setattr(wide, "_copy_offset_view", record)
+    with cpu_as_hpu(wide.install_copy_checks), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(RuntimeError, match="single memory location"):
+            x[2:8].copy_(x[1:7])
+        assert not written
+        with pytest.raises(RuntimeError):
+            x[2:5].copy_(torch.ones(4, dtype=x.dtype))
+    assert written == [2]
+    torch.testing.assert_close(x, torch.arange(12, dtype=x.dtype))
+
+
+@pytest.mark.parametrize("view_fn", [lambda x: x[1:2], lambda x: x[1], lambda x: x[1:2].mT,
+                                     lambda x: x[1:4][1:2], lambda x: x.as_strided((1, 2, 2), (4, 2, 1), 4)])
+def test_offset_view_backward_places_each_element_in_the_parent(view_fn):
+    data = torch.arange(24, dtype=torch.float64).reshape(6, 2, 2)
+
+    def gradients():
+        x = data.clone().requires_grad_()
+        v = view_fn(x)
+        external = torch.arange(1, v.numel() + 1, dtype=x.dtype).reshape(v.shape)
+        return torch.autograd.grad(v, x, external)[0]
+
+    ref = gradients()
+    with cpu_as_hpu(wide.install_copy_checks), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        torch.testing.assert_close(gradients(), ref, rtol=0, atol=0)
