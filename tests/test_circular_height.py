@@ -93,7 +93,9 @@ def test_lazy_mode_uses_native_registration(monkeypatch):
 def test_other_gaudi_generations_keep_native_registration(monkeypatch):
     monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
     monkeypatch.setattr(tpc, "_gaudi2", lambda: False)
+
     def unexpected_registration(*args):
         pytest.fail("Installed a Gaudi2-only correction on another generation")
+
     monkeypatch.setattr(composite, "register_kernels", unexpected_registration)
     composite.install_circular_height("hpu")()
