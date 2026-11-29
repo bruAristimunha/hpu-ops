@@ -1,4 +1,4 @@
-"""Patches for Habana backend bugs that cannot be reached from the dispatcher (#63, #121).
+"""Patches for Habana backend bugs that cannot be reached from the dispatcher.
 
 - ``recipe_compiler.get_input_symbolic`` (#63, dynamic compile only) indexes
   ``input_node.meta["output_strides"]`` on every placeholder, but
@@ -23,10 +23,13 @@
   inputs zero-overhead.
 """
 import functools
+import operator
+from collections import defaultdict
 
 import torch
 import torch.utils._pytree as pytree
 
+from . import tpc
 from ._dispatch import _once, count
 
 _PATCHED = False
@@ -130,5 +133,92 @@ def patch_as_strided_decompositions(table=None, device_type="hpu"):
         for op, fn in originals.items():
             if table.get(op) is installed[op]:
                 table[op] = fn
+
+    return _once(undo)
+
+
+def _activated_pad_grad(node):
+    """The derivative of the ELU or scale before SEANet's reflection-padded convolution."""
+    aten = torch.ops.aten
+    if node.target == aten.where.self:  # 1.21.4 decomposes ELU backward to where(negative, ..., grad * 1).
+        node = node.args[2]
+        if not isinstance(node, torch.fx.Node):
+            return False
+        if node.target == aten.reflection_pad1d_backward.default:
+            return True
+    return (node.target in (aten.elu_backward.default, aten.mul.Tensor, aten.mul.Scalar)
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[0].target == aten.reflection_pad1d_backward.default)
+
+
+def _seanet_shortcuts(partition):
+    aten = torch.ops.aten
+    siblings = defaultdict(list)
+    for node in partition.nodes:
+        if node.target != aten.convolution_backward.default:
+            continue
+        origin = node.meta.get("fwd_nn_module_stack", {}).values()
+        if any(isinstance(cls, type) and cls.__name__ == "SEANetConv1d"
+               and cls.__module__ == "braindecode.modules.seanet" for _, cls in origin):
+            siblings[node.args[0]].append(node)
+    for pair in siblings.values():
+        if len(pair) != 2:
+            continue
+        for conv in pair:
+            weight = conv.args[2].meta.get("val")
+            # SEANet uses an ungrouped, stride-one pointwise convolution for this shortcut.
+            if (not isinstance(weight, torch.Tensor) or weight.ndim != 3 or weight.shape[-1] != 1 or weight.shape[0] != weight.shape[1]
+                    or conv.args[4:10] != ([1], [0], [1], False, [0], 1)):
+                continue
+            # The shortcut has only external inputs, so extracting it cannot introduce a partition cycle.
+            outputs = list(conv.users)
+            if (any(n in partition.nodes for n in conv.all_input_nodes)
+                    or any(n.target is not operator.getitem or n not in partition.nodes for n in outputs)):
+                continue
+            dx = next((n for n in outputs if n.args[1] == 0), None)
+            if dx is not None and any(add.target in (aten.add.Tensor, aten.add_.Tensor)
+                                      and any(_activated_pad_grad(peer) for peer in add.all_input_nodes if peer is not dx)
+                                      for add in dx.users if add in partition.nodes):
+                yield [conv, *outputs]
+
+
+def split_seanet_backward(ctx):
+    """Give each matched shortcut its own compiled recipe after Habana has merged parallel paths."""
+    from torch.fx.passes.infra.partitioner import Partition
+
+    extra = []
+    for part in ctx.current_partitions:
+        for group in list(_seanet_shortcuts(part)):
+            for node in group:
+                part.remove_node(node)
+            extra.append(group)
+            count("seanet_backward_partition")
+    if extra:
+        next_id = 1 + max(p.id for p in ctx.current_partitions + ctx.current_partitions_non_mergeable)
+        ctx.current_partitions.extend(Partition(next_id + i, nodes) for i, nodes in enumerate(extra))
+
+
+def patch_seanet_backward():
+    """Bridge 1.21.4 rejects the joined SEANet Conv1d backward on Gaudi2 (synStatus 26)."""
+    if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
+        return _once(lambda: None)
+    from habana_frameworks.torch.dynamo.compile_backend import passes
+
+    original = passes.pass_fuse_partitions
+    if getattr(original, "_hpu_ops_seanet_patch", False):
+        return _once(lambda: None)
+
+    @functools.wraps(original)
+    def fuse(ctx):
+        if ctx.is_backward and not ctx.is_dynamic and tpc._gaudi2():
+            split_seanet_backward(ctx)
+        return original(ctx)
+
+    fuse._hpu_ops_seanet_patch = True
+    passes.pass_fuse_partitions = fuse
+
+    def undo():
+        if passes.pass_fuse_partitions is fuse:
+            passes.pass_fuse_partitions = original
 
     return _once(undo)

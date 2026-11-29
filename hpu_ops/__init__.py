@@ -252,6 +252,7 @@ def _enable():
             # #121: Habana's compiled unfold/diagonal decompositions emit as_strided on dense
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
+            undo = chain([undo, habana_patch.patch_seanet_backward()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
         except Exception:
@@ -373,7 +374,7 @@ def compile(model, example_input, device="hpu", dynamic=False):
     ``torch.compile(backend="hpu_backend", dynamic=False)``. Static compile is the fastest
     measured mode for EEGNet (6.28 vs eager 10.94 ms/step), Deep4Net (8.52 vs 15.83), ATCNet
     (53.95 vs 114.02) and EpiNT (37.42 vs 61.81); it is not universal — GCNsNet and VEMG2Pose
-    run fastest lazy, and BrainTokenizer/BBL only segmented lazy (COMPATIBILITY.md)."""
+    run fastest lazy, and BBL completes with segmented lazy (COMPATIBILITY.md)."""
     enable()
     params = list(model.parameters())
     if any(isinstance(p, torch.nn.parameter.UninitializedParameter) and p.device.type != "cpu"
