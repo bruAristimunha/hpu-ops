@@ -270,6 +270,47 @@ def patch_as_strided_decompositions(table=None, device_type="hpu"):
     return _once(undo)
 
 
+def patch_unfold_backward(table=None, device_type="hpu"):
+    """Repair Gaudi2 1.21.4 compiled unfold gradients with first-axis or equal-size overlapping windows."""
+    if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
+        return _once(lambda: None)
+    if table is None:
+        table = _backend_decompositions()
+    op = torch.ops.aten.unfold_backward.default
+    original = table.get(op) if table is not None else None
+    if original is None or getattr(original, "_hpu_ops_unfold_backward", False):
+        return _once(lambda: None)
+
+    @functools.wraps(original)
+    def unfold_backward(grad, input_size, dimension, size, step):
+        ndim = len(input_size)
+        if (grad.device.type == device_type and grad.layout == torch.strided
+                and grad.dtype in (torch.float32, torch.float16, torch.bfloat16) and tpc._gaudi2()
+                and -ndim <= dimension < ndim and grad.ndim == ndim + 1 and step > 0 and size > 0):
+            axis = dimension % ndim
+            length = input_size[axis]
+            windows = (length - size) // step + 1
+            if size <= length and (axis == 0 or (step < size and windows * size == length)):
+                # Flattening an unfolded arange can erase overlap when its element count equals the base's.
+                # The bridge's accumulating _unsafe_index_put also fails to compile on the leading axis.
+                starts = torch.arange(windows, dtype=torch.int32, device=grad.device) * step
+                offsets = torch.arange(size, dtype=torch.int32, device=grad.device)
+                indices = (starts[:, None] + offsets).reshape(-1).long()
+                values = grad.movedim(-1, axis + 1).flatten(axis, axis + 1)
+                count("unfold_backward_compile")
+                return grad.new_zeros(input_size).index_add(axis, indices, values)
+        return original(grad, input_size, dimension, size, step)
+
+    unfold_backward._hpu_ops_unfold_backward = True
+    table[op] = unfold_backward
+
+    def undo():
+        if table.get(op) is unfold_backward:
+            table[op] = original
+
+    return _once(undo)
+
+
 def patch_channel_glu_decomposition(table=None, device_type="hpu"):
     """Fill Habana's missing channel GLU decomposition for compiled inference on Conv1d outputs."""
     from .composite import glu

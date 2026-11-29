@@ -59,6 +59,70 @@ def _op_names(nodes):
     return [str(n.target) for n in nodes]
 
 
+@pytest.mark.parametrize("shape,dim,size,step", [((2, 3, 1000), -1, 200, 180), ((13, 2, 3), 0, 4, 3)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_compiled_unfold_backward_uses_window_indices(monkeypatch, shape, dim, size, step, dtype):
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-3")
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
+    op = torch.ops.aten.unfold_backward.default
+    table = get_decompositions([op])
+    undo = habana_patch.patch_unfold_backward(table, device_type="cpu")
+    gen = torch.Generator().manual_seed(12)
+    x = torch.randn(shape, generator=gen).to(dtype).requires_grad_()
+
+    def weighted_patches(t):
+        return t.unfold(dim, size, step).square().sum(-1)
+
+    nodes = []
+    ref = weighted_patches(x)
+    upstream = torch.randn(ref.shape, generator=gen).to(dtype)
+    reference_grad, = torch.autograd.grad(ref, x, upstream)
+    try:
+        compiled = _compile_with_table(weighted_patches, table, nodes, fullgraph=True)
+        out = compiled(x)
+        grad, = torch.autograd.grad(out, x, upstream)
+    finally:
+        undo()
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    torch.testing.assert_close(grad, reference_grad, atol=0, rtol=0)
+    assert "aten.index_add.default" in _op_names(nodes)
+    assert "aten._unsafe_index_put.default" not in _op_names(nodes)
+
+
+def test_compiled_unfold_backward_scope_and_undo(monkeypatch):
+    op = torch.ops.aten.unfold_backward.default
+    native = object()
+    table = {op: lambda *args: native}
+    original = table[op]
+    args = (torch.ones(2, 3, 5, 200), (2, 3, 1000), -1, 200, 180)
+    monkeypatch.setattr(torch, "__version__", "2.8.0+hpu_1.23.0-1")
+    habana_patch.patch_unfold_backward(table, device_type="cpu")()
+    assert table[op] is original
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-3")
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
+    undo = habana_patch.patch_unfold_backward(table, device_type="cpu")
+    nested_undo = habana_patch.patch_unfold_backward(table, device_type="cpu")
+    nested_undo()
+    patched = table[op]
+    expected = op(*args)
+    assert patched is not original
+    torch.testing.assert_close(patched(*args), expected, rtol=0, atol=0)
+    for unchanged in [(args[0].double(), *args[1:]), (args[0].to("meta"), *args[1:]),
+                      (torch.ones(2, 3, 5, 200), (2, 3, 1000), -1, 200, 200),
+                      (torch.ones(2, 3, 4, 4), (2, 3, 13), -1, 4, 3),
+                      (torch.empty(1), (), 0, 1, 1), (args[0], args[1], 5, 200, 180)]:
+        assert patched(*unchanged) is native
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: False)
+    assert patched(*args) is native
+    undo()
+    assert table[op] is original
+    other = lambda *args: None
+    undo = habana_patch.patch_unfold_backward(table, device_type="cpu")
+    table[op] = other
+    undo()
+    assert table[op] is other
+
+
 def test_patch_as_strided_decompositions_noop_off_habana():
     undo = habana_patch.patch_as_strided_decompositions()
     undo()
