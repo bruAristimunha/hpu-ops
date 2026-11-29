@@ -436,8 +436,22 @@ def inference(model, example_input, device="hpu"):
     return run
 
 
-_CONVS = (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)
-_BATCHNORMS = (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d)
+_BATCHNORM_FOR_CONV = {torch.nn.Conv1d: torch.nn.BatchNorm1d, torch.nn.Conv2d: torch.nn.BatchNorm2d,
+                       torch.nn.Conv3d: torch.nn.BatchNorm3d}
+
+
+class _FusedConvBn1d(torch.nn.Conv1d):
+    def __init__(self, conv, bn):
+        super().__init__(conv.in_channels, conv.out_channels, conv.kernel_size, conv.stride, conv.padding,
+                         conv.dilation, conv.groups, bias=False, padding_mode=conv.padding_mode, device="meta")
+        self.weight, self.bias = torch.nn.utils.fusion.fuse_conv_bn_weights(
+            conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias)
+        self.conv, self.bn = conv, bn
+
+    def forward(self, input):
+        if input.ndim == 2:  # BatchNorm1d normalizes the length axis of an unbatched Conv1d output.
+            return self.bn(self.conv(input))
+        return super().forward(input)
 
 
 def fuse(model):
@@ -446,20 +460,30 @@ def fuse(model):
     One fused kernel launch instead of two, at the same precision. Models must be in eval
     mode (running statistics are what gets folded). Each eligible position gets its own
     folded convolution, so other uses of the same module or weights keep their values.
-    Custom forward paths and layers with forward hooks keep their original behavior."""
+    Unbatched Conv1d inputs use the original pair. Custom forward paths and layers with
+    forward hooks installed at fusion time keep their original behavior."""
     if any(module.training for module in model.modules()):
         raise RuntimeError("hpu_ops.fuse: fold in eval mode (training folds would bake the "
                            "running statistics the optimizer still updates)")
 
+    hooks = torch.nn.modules.module
+    if hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+        return model
     for module in model.modules():
-        if not isinstance(module, torch.nn.Sequential) or type(module).forward is not torch.nn.Sequential.forward:
+        if (not isinstance(module, torch.nn.Sequential)
+                or getattr(module.forward, "__func__", None) is not torch.nn.Sequential.forward
+                or type(module).__iter__ is not torch.nn.Sequential.__iter__):
             continue
-        for i in range(len(module) - 1):
-            conv, bn = module[i], module[i + 1]
-            if (type(conv) in _CONVS and type(bn) in _BATCHNORMS and bn.track_running_stats
+        names = list(module._modules)  # Sequential.forward iterates these entries, including aliases.
+        for a, b in zip(names, names[1:]):
+            conv, bn = module._modules[a], module._modules[b]
+            if (_BATCHNORM_FOR_CONV.get(type(conv)) is type(bn) and conv.out_channels == bn.num_features
+                    and bn.track_running_stats
                     and bn.running_mean is not None and bn.running_var is not None
-                    and not (conv._forward_pre_hooks or conv._forward_hooks
-                             or bn._forward_pre_hooks or bn._forward_hooks)):
-                module[i] = torch.nn.utils.fuse_conv_bn_eval(conv, bn)
-                module[i + 1] = torch.nn.Identity().eval()
+                    and all("forward" not in vars(m) and not (m._forward_pre_hooks or m._forward_hooks)
+                            for m in (conv, bn))):
+                folded = (_FusedConvBn1d(conv, bn).eval() if type(conv) is torch.nn.Conv1d
+                          else torch.nn.utils.fuse_conv_bn_eval(conv, bn))
+                setattr(module, a, folded)
+                setattr(module, b, torch.nn.Identity().eval())
     return model
