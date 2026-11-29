@@ -129,3 +129,16 @@ def test_shared_weights_keep_their_partial_derivatives():
     expected, actual = train(original, x, h), train(module, x, h)
     for got, want in zip(actual[2], expected[2]):
         torch.testing.assert_close(got, want, rtol=2e-5, atol=3e-6)
+
+
+def test_new_batch_shapes_after_the_compiler_cache_limit():
+    original = nn.GRU(1, 5, batch_first=True).requires_grad_(False)
+    module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(cache_size_limit=1):
+            for batch in (2, 3, 4):
+                x = torch.randn(batch, 8, 1)
+                torch.testing.assert_close(module(x)[0], original(x)[0])
+    finally:
+        torch._dynamo.reset()

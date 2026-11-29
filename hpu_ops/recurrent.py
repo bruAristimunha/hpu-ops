@@ -37,7 +37,8 @@ def _lstm_step(input, hidden, cell, *weights):
 
 @functools.lru_cache(maxsize=None)
 def _compiled(function, backend):
-    return torch.compile(function, backend=backend, dynamic=False, fullgraph=True)
+    # When many shapes exhaust Dynamo's recompile limit, the same arithmetic can run eagerly.
+    return torch.compile(function, backend=backend, dynamic=False, fullgraph=False)
 
 
 class _RecurrentStep(torch.autograd.Function):
