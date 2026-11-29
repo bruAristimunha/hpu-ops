@@ -858,11 +858,15 @@ class Cholesky(torch.autograd.Function):
         with torch._C._AutoDispatchBelowADInplaceOrView(), torch.autocast(A.device.type, enabled=False):
             insert_batch = A.dim() == 3 and A.shape[0] == A.shape[-1]
             matrix = A.unsqueeze(1) if insert_batch else A
-            # ATen's functional Cholesky returns column-major matrices, including in its Meta kernel.
-            # AOT uses these strides for subsequent operations on the saved factor.
-            out = torch.empty_like(matrix.mT, memory_format=torch.contiguous_format).mT
-            aten.linalg_cholesky.out(matrix, upper=upper, out=out)
-            return out.squeeze(1) if insert_batch else out
+            # Habana reads the lower triangle for both values of upper. Transposing the input
+            # selects the requested triangle. Choose the out strides so the public factor is
+            # column-major in both cases, as ATen's functional and Meta kernels specify.
+            matrix = matrix.mT if upper else matrix
+            out = torch.empty_like(matrix, memory_format=torch.contiguous_format)
+            out = out if upper else out.mT
+            aten.linalg_cholesky.out(matrix, out=out)
+            factor = out.mT if upper else out
+            return factor.squeeze(1) if insert_batch else factor
 
     @staticmethod
     def forward(ctx, A, upper=False):
@@ -900,10 +904,19 @@ class _TracedCholesky(torch.autograd.Function):
 
     @staticmethod
     def forward(op, A, upper=False):
-        if A.dim() == 3 and A.shape[0] == A.shape[-1]:
-            # in the graph itself, so Habana's recipe compiler sees the 4-D factorization
-            return _below_autograd(op, A.unsqueeze(1), upper=upper).squeeze(1)
-        return _below_autograd(op, A, upper=upper)
+        insert_batch = A.dim() == 3 and A.shape[0] == A.shape[-1]
+        matrix = A.unsqueeze(1) if insert_batch else A
+        if A.dtype == torch.float32 and A.dim() >= 2 and A.shape[-2] == A.shape[-1]:
+            # Bridge 1.21.4 returns a row-major factor from compiled cholesky_ex even though
+            # AOT declares it column-major. The explicit row-major copy gives ATen and the
+            # bridge the same layout for saved batch views. The final transposition returns
+            # the requested triangle with ATen's public column-major strides.
+            matrix = matrix.mT.contiguous() if upper else matrix
+            lower = _below_autograd(op, matrix, upper=False).clone(memory_format=torch.contiguous_format)
+            factor = lower.mT if upper else lower.mT.clone(memory_format=torch.contiguous_format).mT
+        else:
+            factor = _below_autograd(op, matrix, upper=upper)
+        return factor.squeeze(1) if insert_batch else factor
 
     @staticmethod
     def setup_context(ctx, inputs, output):
