@@ -54,3 +54,26 @@ def test_batch_norm_native_cases_keep_the_original_buffer(shape, training, momen
     call = norm._batch_norm_kernel("cpu", original)
     assert call(x, None, None, None, var, training, momentum, 1e-5, True) is x
     assert seen[0] is var
+
+
+@pytest.mark.skipif("+hpu_1.21.4-" not in torch.__version__, reason="Gaudi bridge regression")
+def test_compiled_batch_norm_cumulative_momentum():
+    import hpu_ops
+
+    hpu_ops.enable()
+    if torch.hpu.get_device_name(0).upper() != "GAUDI2" or hpu_ops.tpc.lazy_mode():
+        pytest.skip("requires Gaudi2 eager bridge and hpu_backend")
+    cpu = torch.nn.BatchNorm1d(4, momentum=None)
+    device = torch.nn.BatchNorm1d(4, momentum=None).to("hpu")
+    compiled = torch.compile(device, backend="hpu_backend", dynamic=False)
+    gen = torch.Generator().manual_seed(29)
+    for size in (2, 9, 4, 9, 2):
+        x = torch.randn(size, 4, generator=gen)
+        expected = cpu(x)
+        actual = compiled(x.to("hpu"))
+        grad = torch.randn(expected.shape, generator=gen)
+        expected.backward(grad)
+        actual.backward(grad.to("hpu"))
+        torch.testing.assert_close(actual.cpu(), expected.detach(), rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(device.running_var.cpu(), cpu.running_var)
+    torch.testing.assert_close(device.weight.grad.cpu(), cpu.weight.grad, rtol=1e-4, atol=1e-5)

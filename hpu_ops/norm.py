@@ -102,7 +102,9 @@ def install_batch_norm(device_type):
     op = aten.batch_norm.default
     key = DispatchKey.CompositeImplicitAutograd
     original = functools.partial(op._op_dk, key)
-    kernel = _batch_norm_kernel(device_type, original)
+    # A graph break for cumulative momentum resumes eager dispatch under Dynamo.
+    # AOT still traces the composite kernel below when the operation is in the graph.
+    kernel = torch.compiler.disable(_batch_norm_kernel(device_type, original))
     return chain([
         replace_py_kernels(op, (key,), lambda previous: _batch_norm_kernel(device_type, previous)),
         register_kernels(device_type, [(op, "Autograd{}", kernel)]),
