@@ -1,6 +1,8 @@
 """The NaN rewrites of the max/min family (``hpu_ops.extrema``) on the CPU standing in for HPU, with a stand-in for
 Gaudi's kernels that drops NaN as the card does (measured, bridge 1.21.4): results, indices and gradients must be
 the CPU's own, which propagates NaN."""
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -206,6 +208,7 @@ def compiled(f, nodes, **options):
 @pytest.fixture
 def card(monkeypatch):
     """extrema installed for "cpu", over the NaN-dropping stand-in of Gaudi's kernels; yields the call counts."""
+    monkeypatch.setattr(extrema, "_LIMITED_STABLE_SORT", True)
     monkeypatch.setattr(extrema, "native", gaudi)
     monkeypatch.setattr(extrema, "native_backend", gaudi_backend)
     monkeypatch.setattr(extrema, "native_out", gaudi_out)
@@ -815,6 +818,38 @@ def test_sort_gradients_are_torch_s(card, name):
         same(got[1], want[1])
 
 
+@pytest.mark.parametrize("n, vector, limited, native", [
+    (37, True, True, True), (37, False, True, True), (38, False, True, False),
+    (4096, False, True, False), (4097, False, True, True), (4096, False, False, True),
+])
+def test_stable_sort_bridge_and_tie_key_limits(card, monkeypatch, n, vector, limited, native):
+    # Some rows reach the largest packed key, others contain ties and special values.
+    x = rows(n=n, dtype=torch.float32)
+    x[0] = torch.arange(n, dtype=x.dtype)
+    x[1] = x[0].flip(0)
+    x[2, ::3], x[2, 1::3] = float("inf"), torch.finfo(x.dtype).max
+    if vector:
+        x = x[2]
+    monkeypatch.setattr(extrema, "_LIMITED_STABLE_SORT", limited)
+
+    def sort(t):
+        return t.sort(stable=True, descending=True)
+
+    want, want_index, want_grad = _reference(grads, sort, x)
+    primitive = extrema._primitive
+    raw = Mock(wraps=primitive(aten.sort.stable, x))
+    monkeypatch.setattr(extrema, "_primitive", lambda op, like: raw if op is aten.sort.stable else primitive(op, like))
+    got, index, grad = grads(sort, x)
+    same((got, index, grad), (want, want_index, want_grad))
+    assert raw.called and any(c.kwargs["stable"] for c in raw.call_args_list) == native
+    if vector:
+        assert raw.call_args_list[0].args[0].shape == (1, n)
+    out = torch.empty_like(x), torch.empty_like(x, dtype=torch.int64)
+    with torch.inference_mode():
+        torch.sort(x, stable=True, descending=True, out=out)
+    same(out, (want, want_index))
+
+
 def test_sort_without_nan_matches_including_ties_and_infs(card):
     g = torch.Generator().manual_seed(0)
     x = torch.randn(4, 1200, generator=g)
@@ -907,6 +942,14 @@ def test_the_sort_family_is_rewritten_under_compile(card, name):
     dim = 0 if ("dim0" in name or name == "msort") else -1
     same_selection(got, _reference(f, x), x, dim, name in STABLE)
     assert card["sort"] + card["topk"] + card["kthvalue"] > 0
+
+
+def test_compiled_stable_sort_orders_equal_keys_on_device(card):
+    f, nodes = SORTS["sort_stable"], []
+    x = rows(n=38, dtype=torch.float32)
+    got = grads(compiled(f, nodes, dynamic=False), x)
+    same(got, _reference(grads, f, x))
+    assert "aten.cumsum.default" in ops(nodes)
 
 
 def test_nan_propagation_opt_out(monkeypatch):
