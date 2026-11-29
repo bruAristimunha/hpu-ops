@@ -267,7 +267,10 @@ def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
     dtype = _opmath(query.dtype)
     with torch.autocast(query.device.type, enabled=False):
         q, k, v = query.to(dtype), key.to(dtype), value.to(dtype)
-        scores = q @ k.transpose(-2, -1) * (scale if scale is not None else query.shape[-1] ** -0.5)
+        # As in ATen's math SDPA, scale both operands before their products can overflow or underflow.
+        root_scale = query.size(-1) ** -0.25 if scale is None else math.sqrt(abs(scale))
+        query_scale = -root_scale if scale is not None and scale < 0 else root_scale
+        scores = (q * query_scale) @ (k.transpose(-2, -1) * root_scale)
         if is_causal:
             attn_mask = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
                                    device=query.device).tril()
@@ -302,16 +305,43 @@ def _sdpa_takes(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=Fals
     return all(h == heads[0] for h in heads[1:])
 
 
+def _learned_sdpa_mask(mask, device_type):
+    return isinstance(mask, torch.Tensor) and mask.device.type == device_type and mask.requires_grad
+
+
+def _patch_sdpa_mask_grad(op, device_type):
+    """Use ATen's math implementation while tracing masks that the vendor's fused backward cannot differentiate."""
+    key = getattr(DispatchKey, f"Autograd{device_type.upper()}")
+
+    def wrap(original):
+        def kernel(query, key, value, attn_mask=None, *args, **kwargs):
+            if torch.is_grad_enabled() and _learned_sdpa_mask(attn_mask, device_type):
+                count("sdpa_mask_grad")
+                return op._op_dk(DispatchKey.CompositeImplicitAutograd, query, key, value, attn_mask, *args, **kwargs)
+            return original(query, key, value, attn_mask, *args, **kwargs)
+        return kernel
+
+    return replace_py_kernels(op, (key,), wrap)
+
+
 def install_sdpa(device_type):
     """``scaled_dot_product_attention`` on ``device_type`` as ``sdpa_math`` where Habana has no
     fused kernel to register (bridge 1.21 without the override setting: attention then runs
     through the bridge's slower decomposition, and its fused kernel is wrong for some view
-    layouts). Registrations only fill keys Habana left empty, so a working fused kernel -
-    and every call this declines (head errors) - keeps the native path. Returns an undo."""
+    layouts). Registrations fill keys Habana left empty. On 1.21.4 the fused backward drops
+    gradients of a learned mask; AOTAutograd traces that case through ATen's math backend. Returns an undo."""
     op = aten.scaled_dot_product_attention.default
     # ATen registers SDPA's native implementation at CompositeImplicitAutograd.
     kernel = _kernel(op, "sdpa", sdpa_math, _sdpa_takes, DispatchKey.CompositeImplicitAutograd)
-    return register_kernels(device_type, [(op, "Autograd{}", kernel), (op, "{}", kernel)])
+    has_vendor_override = torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), f"Autograd{device_type.upper()}")
+    undo = register_kernels(device_type, [(op, "Autograd{}", kernel), (op, "{}", kernel)])
+    if has_vendor_override and torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4":
+        try:
+            return chain([undo, _patch_sdpa_mask_grad(op, device_type)])
+        except Exception:
+            undo()
+            raise
+    return undo
 
 
 _PAIRED_UNIQUE_BRIDGE = torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4"
