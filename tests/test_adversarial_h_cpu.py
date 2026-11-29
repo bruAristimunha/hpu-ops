@@ -2,7 +2,9 @@
 The first tests are the round-2 breaks (mask puts that differ from ATen's index_put_), fixed by keeping the native op
 for a value of another dtype and for a destination whose elements overlap; the rest widen the coverage."""
 import contextlib
+import math
 import warnings
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -414,6 +416,45 @@ def test_review_10_model_parity_fails_a_missing_gradient(monkeypatch):
     assert failed == ["b"]
     _, failed = mp.grad_failures({"w": float("nan")}, {"w": 0.0})
     assert failed == ["w"]
+
+
+def test_model_parity_rejects_a_nonfinite_cpu32_gradient(monkeypatch):
+    mp = _import_gaudi_script("model_parity", monkeypatch)
+    ref = {"w": torch.ones(3)}
+    cpu32 = {"w": torch.tensor([1.0, float("nan"), 1.0])}
+    thresholds, failed = mp.grad_failures(mp.rel_errs(ref, ref, 1e-3), mp.rel_errs(cpu32, ref, 1e-3))
+    assert failed == ["w"]
+    assert math.isnan(thresholds["w"])
+
+
+@pytest.mark.parametrize("hpu_loss, cpu32_loss, expected", [
+    (1.0015, 1.0002, "ok"), (1.0, math.nan, "fail"), (1.0, math.inf, "fail"),
+])
+def test_model_parity_checks_cpu32_loss(monkeypatch, hpu_loss, cpu32_loss, expected):
+    mp = _import_gaudi_script("model_parity", monkeypatch)
+    model = torch.nn.Linear(1, 2)
+    losses = iter((hpu_loss, 1.0, cpu32_loss))  # HPU, CPU64, CPU32
+    monkeypatch.setattr(mp, "make", lambda *args: (model, None, 0))
+    monkeypatch.setattr(mp, "batches", lambda *args: ([None], [None]))
+    monkeypatch.setattr(mp, "fwd_bwd", lambda *args: next(losses))
+    result = mp.part_grads("test", None)
+    assert result["status"] == expected
+    assert result["loss_ok"] == (expected == "ok")
+
+
+@pytest.mark.parametrize("cpu_curve, expected", [
+    ([1.2, 1.0], "ok"), ([1.0, math.inf], "fail"), ([math.nan, 1.0], "fail"),
+])
+def test_model_parity_checks_the_cpu_training_curve(monkeypatch, cpu_curve, expected):
+    mp = _import_gaudi_script("model_parity", monkeypatch)
+    curves = iter(([1.0, 1.0], cpu_curve))
+    monkeypatch.setattr(mp, "curve", lambda *args: next(curves))
+    result = mp.part_train("test", SimpleNamespace(steps=2, nb=1))
+    assert result["status"] == expected
+    assert result["final_within_5pct"] == (expected == "ok")
+    assert not result["hpu_nan"]
+    assert result["cpu_nonfinite"] == (expected == "fail")
+    assert math.isnan(result["max_rel_dloss"]) == (expected == "fail")
 
 
 def test_review_11_probes_fail_a_nan_gradient(monkeypatch):
