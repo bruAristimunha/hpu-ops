@@ -74,19 +74,49 @@ def test_compile_children_wraps_each_child():
         hpu_ops.compile_children(model, torch.randn(1, 3), device="cpu")
 
 
-def test_compile_children_depth_and_match_select_modules():
-    # depth/match selection is pure tree walking: capture the compile calls
-    compiled = []
-    real_compile = hpu_ops.torch.compile
-    monkey = lambda child, **kw: compiled.append(child) or child  # noqa: E731
-    hpu_ops.torch.compile = monkey
-    try:
-        model = torch.nn.Sequential(
-            torch.nn.Sequential(torch.nn.Linear(3, 2), torch.nn.ReLU()), torch.nn.Linear(2, 1))
-        hpu_ops.compile_children(model, device="cpu", depth=2, match="0.0")
-    finally:
-        hpu_ops.torch.compile = real_compile
-    assert compiled == [model[0][0]]  # only the depth-2 Linear under "0."
+def test_compile_children_depth_and_match_select_modules(monkeypatch):
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: fn)
+    model = torch.nn.Sequential(
+        torch.nn.Sequential(torch.nn.Linear(3, 2), torch.nn.ReLU()), torch.nn.Linear(2, 1))
+    hpu_ops.compile_children(model, device="cpu", depth=2, match="0.0")
+    assert [m for m in model.modules() if m._compiled_call_impl is not None] == [model[0][0]]
+
+
+def test_compile_children_keeps_module_containers_and_shared_children(monkeypatch):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared = torch.nn.Linear(3, 3)
+            self.paths = torch.nn.ModuleList([torch.nn.ModuleDict({"linear": self.shared, "act": torch.nn.Sigmoid()})])
+            self.activation = torch.nn.Sequential(torch.nn.ReLU())
+
+        def forward(self, x):
+            for path in self.paths:
+                x = path["act"](path["linear"](x))
+            return self.shared(self.activation[0](x))
+
+    model = Model()
+    x = torch.randn(2, 3, requires_grad=True)
+    keys = list(model.state_dict())
+    expected = model(x)
+    expected_grad, = torch.autograd.grad(expected.sum(), x)
+    compiled_graphs = []
+
+    def backend(graph, inputs):
+        compiled_graphs.append(graph)
+        return graph.forward
+
+    real_compile = torch.compile
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: real_compile(fn, backend=backend, dynamic=False))
+    hpu_ops.compile_children(model, device="cpu")
+    actual = model(x)
+    actual_grad, = torch.autograd.grad(actual.sum(), x)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_grad, expected_grad)
+    assert compiled_graphs
+    assert model.paths[0]["act"]._compiled_call_impl is not None
+    assert model.paths[0]["linear"] is model.shared
+    assert list(model.state_dict()) == keys
 
 
 def test_inference_freezes_and_wraps():
