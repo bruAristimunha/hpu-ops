@@ -6,8 +6,10 @@ random input of batch 32, mean-square loss; ``braindecode_kernels.patch_braindec
 Per model: one warm-up step (forward, backward, Adam), then ``hpu_ops.strict("report")`` over ``STEPS`` steps (counts
 per step), the mean ms of ``TIMED`` synced steps without strict mode, and the inference_mode forward under strict
 mode. A compiled model gets a fresh Dynamo cache and a training warm-up with block-level fallback counters.
-``dynamo_graphs`` counts graph fragments submitted to the HPU backend. Timing requires a captured training graph
-and no new submissions in the timed window. ``strict_mode`` is the execution mode of ``step_rows`` and ``infer_rows``:
+``dynamo_graphs`` counts graph fragments submitted to the HPU backend and executions per timed forward.
+A synchronized, unmonitored training step warms device recipes after strict diagnostics. Timing requires each
+forward to execute a graph and no new Dynamo graph or HPU recipe during timing.
+``strict_mode`` is the execution mode of ``step_rows`` and ``infer_rows``:
 per-op checks run eagerly on the eager bridge, while ``--step-check`` keeps compilation active and reads block-level
 fallback counters. One ``RESULT {json}`` line per model, also appended to ``--out``."""
 import argparse
@@ -141,25 +143,36 @@ def run(name, make, hpu_ops, compiled):
             stage = "compile"
             if LAZY:
                 raise RuntimeError("compiled census requires PT_HPU_LAZY_MODE=0")
+            from habana_frameworks.torch.hpu.metrics import metric_global
+
             torch.compiler.reset()
             hpu_backend = torch._dynamo.lookup_backend("hpu_backend")
             graph_count = 0
+            graph_runs = 0
+            recipes = metric_global("graph_compilation")
             row["dynamo_graphs"] = {}
 
             def backend(graph, inputs):
                 nonlocal graph_count
-                result = hpu_backend(graph, inputs)
+                run_graph = hpu_backend(graph, inputs)
                 graph_count += 1
-                return result
+
+                def execute(*args, **kwargs):
+                    nonlocal graph_runs
+                    result = run_graph(*args, **kwargs)
+                    graph_runs += 1
+                    return result
+
+                return execute
 
             fwd = torch.compile(model, backend=backend, dynamic=False)
         params = [p for p in model.parameters() if p.requires_grad]
         opt = torch.optim.Adam(params, 1e-3) if params else None
 
-        def step():
+        def step(forward=fwd):
             if opt is not None:
                 opt.zero_grad(set_to_none=True)
-            out = first_tensor(fwd(xb))
+            out = first_tensor(forward(xb))
             if out is None:
                 raise RuntimeError("sweep: the model returned no floating tensor to train on")
             if loss_kind == "ce" and out.dim() == 2:
@@ -201,18 +214,37 @@ def run(name, make, hpu_ops, compiled):
                 sync()
             row["step_rows"] = rows(hpu_ops, STEPS)
             hpu_ops.strict_reset()
-            stage = "timed steps"
+            timed_forward = fwd
             if compiled:
+                stage = "timing warm-up"
+                before_warmup = dict(recipes.stats())["TotalNumber"]
+                step()
+                sync()
+                before_recipes = dict(recipes.stats())["TotalNumber"]
+                row["bridge_recipe_compilations"] = {"timing_warmup": before_recipes - before_warmup}
                 before_timing = graph_count
+                timed_runs = []
+
+                def timed_forward(x):
+                    before = graph_runs
+                    result = fwd(x)
+                    timed_runs.append(graph_runs - before)
+                    return result
+
+            stage = "timed steps"
             t = time.perf_counter()
             for _ in range(TIMED):
-                keep = step()
+                keep = step(timed_forward)
             sync()
             ms = round((time.perf_counter() - t) / TIMED * 1e3, 2)
             if compiled:
-                row["dynamo_graphs"]["timed_new"] = graph_count - before_timing
-                if graph_count != before_timing:
-                    raise RuntimeError("Dynamo submitted a new graph during timing")
+                new_graphs = graph_count - before_timing
+                new_recipes = dict(recipes.stats())["TotalNumber"] - before_recipes
+                row["dynamo_graphs"].update(timed_new=new_graphs, timed_executions=timed_runs)
+                row["bridge_recipe_compilations"]["timed"] = new_recipes
+                if not all(timed_runs) or new_graphs or new_recipes:
+                    raise RuntimeError(f"unstable compiled timing: {timed_runs} graph executions per forward, "
+                                       f"{new_graphs} new Dynamo graphs and {new_recipes} new HPU recipes")
             row["ms_per_step"] = ms
             del keep
             stage = "inference"
