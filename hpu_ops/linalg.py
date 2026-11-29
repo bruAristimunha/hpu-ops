@@ -958,6 +958,95 @@ def install_cholesky(device_type):
                                                   traced=_TracedCholesky)])
 
 
+def _cholesky_ex_compute(A: torch.Tensor, upper: bool, check_errors: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """A factor and LAPACK status, kept together as one node through AOT Autograd."""
+    if A.device.type == "hpu" and A.size(-1) <= tpc.MAXN and tpc.ready():
+        factor, info = tpc.cholesky_ex(A, upper)
+    elif A.device.type == "hpu":
+        factor, info = _on_cpu(aten.linalg_cholesky_ex.default, (A,), dict(upper=upper, check_errors=False))
+        # Lazy HPU transfers return contiguous storage. Keep LAPACK's output
+        # layout, including when AOT Autograd captured this host route.
+        factor = factor.mT.contiguous().mT
+    else:
+        # The distinct out= overload reaches LAPACK on the CPU stand-in.
+        factor, info = aten.linalg_cholesky_ex.L(A, upper=upper, L=A.new_empty(0),
+                                                 info=A.new_empty(0, dtype=torch.int32))
+    if check_errors:
+        # The normal unchecked call returns its info on the device. ATen's CPU
+        # checker formats the first failed pivot and batch item when requested.
+        with _strict.host_read("linalg_cholesky_ex: check_errors", info):
+            aten._linalg_check_errors(info.cpu(), "torch.linalg.cholesky_ex", is_matrix=A.dim() == 2)
+    return factor, info
+
+
+_cholesky_ex_card = torch.library.custom_op("hpu_ops::cholesky_ex_card", _cholesky_ex_compute, mutates_args=())
+_cholesky_ex_card.register_kernel("hpu", _cholesky_ex_compute)
+
+
+@_cholesky_ex_card.register_fake
+def _cholesky_ex_card_fake(A, upper, check_errors):
+    return A.new_empty(A.mT.shape).mT, A.new_empty(A.shape[:-2], dtype=torch.int32)
+
+
+def _cholesky_ex_setup(ctx, inputs, output):
+    ctx.upper = inputs[1]
+    ctx.save_for_backward(output[0])
+    ctx.mark_non_differentiable(output[1])
+
+
+def _cholesky_ex_backward(ctx, grad, _info):
+    factor, = ctx.saved_tensors
+    if ctx.upper:
+        return _cholesky_grad(factor.mT, grad.mT).mT, None, None
+    return _cholesky_grad(factor, grad), None, None
+
+
+_cholesky_ex_card.register_autograd(_cholesky_ex_backward, setup_context=_cholesky_ex_setup)
+
+
+def install_cholesky_ex(device_type):
+    """Return the first failed pivot for each small Gaudi2 float32 matrix."""
+    op = aten.linalg_cholesky_ex.default
+    out_op = aten.linalg_cholesky_ex.L
+
+    def supported(A):
+        return (A.dtype == torch.float32 and A.dim() >= 2 and A.shape[-2] == A.shape[-1]
+                and A.numel() > 0)
+
+    def autograd(A, *, upper=False, check_errors=False):
+        if supported(A) and not _transformed(A):
+            count("cholesky_ex")
+            return _cholesky_ex_card(A, upper, check_errors)
+        return op._op_dk(torch._C.DispatchKey.Autograd, A, upper=upper, check_errors=check_errors)
+
+    def backend(A, *, upper=False, check_errors=False):
+        if supported(A):
+            count("cholesky_ex")
+            return _cholesky_ex_card(A, upper, check_errors)
+        factor, status = _on_cpu(op, (A,), dict(upper=upper, check_errors=check_errors))
+        # The lazy bridge transfers host results in contiguous order. Restore
+        # LAPACK's column-major factor for consumers above the TPC size bound.
+        return factor.mT.contiguous().mT, status
+
+    def write_out(A, *, upper=False, check_errors=False, L, info):
+        if (not supported(A) or A.device != L.device or A.device != info.device
+                or L.dtype != A.dtype or info.dtype != torch.int32):
+            return _out_on_cpu(out_op, (A,), dict(upper=upper, check_errors=check_errors), dict(L=L, info=info))
+        factor, status = _cholesky_ex_card(A, upper, check_errors)
+        _into(L, factor)
+        if info.shape != status.shape:
+            if info.numel():
+                warnings.warn(RESIZE_WARNING.format(old=list(info.shape), new=list(status.shape)), stacklevel=2)
+            info.resize_(status.shape)
+        info.copy_(status)
+        return L, info
+
+    installs = [register_kernels(device_type, [(op, "Autograd{}", autograd)])]
+    if device_type == "hpu":
+        installs.append(_dispatch.override_kernels(device_type, [(op, backend), (out_op, write_out)]))
+    return _dispatch.chain(installs)
+
+
 def install_cholesky_solve(device_type):
     """``cholesky_solve`` on ``device_type``: on HPU, float32 with n <= ``tpc.MAXN`` as two TPC substitutions
     (``tpc.tri_solve``), other calls through hpu-ops' CPU route; on the CPU stand-in, the composite (two matmuls with

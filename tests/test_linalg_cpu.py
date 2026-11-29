@@ -47,6 +47,51 @@ def general(*batch, n, dtype=torch.float64):
     return torch.randn(*batch, n, n, dtype=dtype) + n * torch.eye(n, dtype=dtype)
 
 
+# ---- Cholesky status
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_ex_reports_bad_minors_and_keeps_selected_triangle(upper):
+    rng = torch.Generator().manual_seed(314)
+    a = torch.randn(5, 4, 4, generator=rng)
+    a = a @ a.mT + torch.eye(4)
+    for b in range(1, 5):
+        k = b - 1
+        a[b, k, :k] = a[b, :k, k] = 0
+        a[b, k, k] = 0 if b % 2 else -1
+    unused = torch.tril(torch.ones(4, 4, dtype=torch.bool), -1) if upper else torch.triu(torch.ones(4, 4, dtype=torch.bool), 1)
+    a[:, unused] = float("nan")
+    ref, info = torch.linalg.cholesky_ex(a, upper=upper)
+    with cpu_as_hpu(linalg.install_cholesky_ex) as calls:
+        factor, status = torch.linalg.cholesky_ex(a, upper=upper)
+        assert calls["cholesky_ex"] == 1
+        torch.testing.assert_close(status, torch.arange(5, dtype=torch.int32))
+        torch.testing.assert_close(status, info)
+        torch.testing.assert_close(factor[0], ref[0], check_stride=True)
+        with pytest.raises(torch.linalg.LinAlgError, match="leading minor"):
+            torch.linalg.cholesky_ex(a, upper=upper, check_errors=True)
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_ex_in_compiled_loss(upper):
+    a = spd(3, n=5, dtype=torch.float32).requires_grad_()
+    grad = torch.randn_like(a)
+
+    def losses(x):
+        factor, status = torch.linalg.cholesky_ex(x, upper=upper)
+        return (factor * grad).sum(), status
+
+    expected, _ = losses(a)
+    expected_grad, = torch.autograd.grad(expected, a)
+    with cpu_as_hpu(linalg.install_cholesky_ex):
+        execute = torch.compile(losses, backend="aot_eager", fullgraph=True)
+        actual, info = execute(a)
+        actual_grad, = torch.autograd.grad(actual, a)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual_grad, expected_grad)
+        assert info.dtype == torch.int32 and not info.any()
+
+
 # ---- triangular solve
 
 

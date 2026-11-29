@@ -160,6 +160,11 @@ static habana::PartialOutputMetaDataVector big_meta(const at::Stack& inputs) {
   auto u = inputs[0].toTensor();
   return {habana::PartialOutputMetaData{u.scalar_type(), u.sizes().vec()}};
 }
+static habana::PartialOutputMetaDataVector cholesky_meta(const at::Stack& inputs) {
+  auto a = inputs[0].toTensor();
+  return {habana::PartialOutputMetaData{a.scalar_type(), a.sizes().vec()},
+          habana::PartialOutputMetaData{a.scalar_type(), {a.size(0), 1}}};
+}
 static habana::PartialOutputMetaDataVector eigh_meta(const at::Stack& inputs) {
   auto a = inputs[0].toTensor();
   return {habana::PartialOutputMetaData{a.scalar_type(), {a.size(0), a.size(1)}},
@@ -265,6 +270,7 @@ static bool registered_complex = [] {
 }();
 static bool registered = [] {
   habana::custom_op::registerUserCustomOp("linalg_tpc::gj_large", "gj_large_f32_gaudi2", large_meta, nullptr);
+  habana::custom_op::registerUserCustomOp("linalg_tpc::chol_info", "chol_info_f32_gaudi2", cholesky_meta, nullptr);
   habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_eigh", "jacobi_eigh_f32_gaudi2", eigh_meta, nullptr);
   habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_eigh_fused", "jacobi_eigh_fused_f32_gaudi2", eigh_meta, nullptr);
   habana::custom_op::registerUserCustomOp("linalg_tpc::jacobi_big", "jacobi_big_f32_gaudi2", big_meta, nullptr);
@@ -484,6 +490,12 @@ std::tuple<at::Tensor, at::Tensor> jacobi_eigh(at::Tensor a) {
   auto out = desc.execute(inputs);
   return {out[0], out[1]};
 }
+std::tuple<at::Tensor, at::Tensor> chol_info(at::Tensor a) {
+  auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("linalg_tpc::chol_info");
+  std::vector<c10::IValue> inputs{a};
+  auto out = op.execute(inputs);
+  return {out[0], out[1]};
+}
 std::tuple<at::Tensor, at::Tensor> jacobi_eigh_fused(at::Tensor a) {
   std::vector<c10::IValue> inputs{a};
   auto desc = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor("linalg_tpc::jacobi_eigh_fused");
@@ -541,6 +553,7 @@ TORCH_LIBRARY(linalg_tpc, m) {
   m.def("lu_perm(Tensor p) -> Tensor");
   m.def("lu_solve(Tensor lu, Tensor p, Tensor b) -> Tensor");
   m.def("jacobi_eigh(Tensor a) -> (Tensor, Tensor)");
+  m.def("chol_info(Tensor a) -> (Tensor, Tensor)");
   m.def("jacobi_eigh_fused(Tensor a) -> (Tensor, Tensor)");
   m.def("tri_solve_lower(Tensor a, Tensor b) -> Tensor");
   m.def("tri_solve_upper(Tensor a, Tensor b) -> Tensor");
@@ -582,6 +595,7 @@ TORCH_LIBRARY_IMPL(linalg_tpc, HPU, m) {
   m.impl("lu_perm", lu_perm);
   m.impl("lu_solve", lu_solve);
   m.impl("jacobi_eigh", jacobi_eigh);
+  m.impl("chol_info", chol_info);
   m.impl("jacobi_eigh_fused", jacobi_eigh_fused);
   m.impl("tri_solve_lower", tri_solve_lower);
   m.impl("tri_solve_upper", tri_solve_upper);
@@ -684,6 +698,9 @@ TORCH_LIBRARY_IMPL(linalg_tpc, Meta, m) {
     return std::make_tuple(a.new_empty({a.size(0), a.size(1)}), a.new_empty(a.sizes()));
   };
   m.impl("jacobi_eigh", eigh_outputs);
+  m.impl("chol_info", [](at::Tensor a) {
+    return std::make_tuple(a.new_empty(a.sizes()), a.new_empty({a.size(0), 1}));
+  });
   m.impl("jacobi_eigh_fused", eigh_outputs);
   m.impl("tri_solve_lower", tri_meta_tensor);
   m.impl("tri_solve_upper", tri_meta_tensor);
@@ -958,6 +975,14 @@ static auto wshape = [](const at::Stack& s) {
   auto a = s[0].toTensor();
   return std::vector<int64_t>{a.size(0), a.size(1)};
 };
+static bool registered_cholesky = [] {
+  std::vector<habana::custom_op::InputDesc> in{{habana::custom_op::input_type::TENSOR, 0}};
+  auto info_shape = [](const at::Stack& s) { return std::vector<int64_t>{s[0].toTensor().size(0), 1}; };
+  std::vector<habana::custom_op::OutputDesc> out{{0, c10::ScalarType::Float, xshape_a},
+                                                 {1, c10::ScalarType::Float, info_shape}};
+  REGISTER_CUSTOM_OP_ATTRIBUTES("linalg_tpc::chol_info", "chol_info_f32_gaudi2", in, out, nullptr);
+  return true;
+}();
 static bool registered_eigh = [] {
   std::vector<habana::custom_op::InputDesc> in{{habana::custom_op::input_type::TENSOR, 0}};
   std::vector<habana::custom_op::OutputDesc> out{{0, c10::ScalarType::Float, wshape},
@@ -1177,6 +1202,12 @@ std::tuple<at::Tensor, at::Tensor> jacobi_eigh(at::Tensor a) {
   auto out = op.execute(inputs);
   return {out[0], out[1]};
 }
+std::tuple<at::Tensor, at::Tensor> chol_info(at::Tensor a) {
+  auto op = habana::custom_op::HabanaCustomOpDescriptor::getCustomOpDescriptor("linalg_tpc::chol_info");
+  std::vector<c10::IValue> inputs{a};
+  auto out = op.execute(inputs);
+  return {out[0], out[1]};
+}
 std::tuple<at::Tensor, at::Tensor> jacobi_eigh_fused(at::Tensor a) {
   auto op = habana::custom_op::HabanaCustomOpDescriptor::getCustomOpDescriptor("linalg_tpc::jacobi_eigh_fused");
   std::vector<c10::IValue> inputs{a};
@@ -1233,6 +1264,7 @@ TORCH_LIBRARY(linalg_tpc, m) {
   m.def("lu_perm(Tensor p) -> Tensor");
   m.def("lu_solve(Tensor lu, Tensor p, Tensor b) -> Tensor");
   m.def("jacobi_eigh(Tensor a) -> (Tensor, Tensor)");
+  m.def("chol_info(Tensor a) -> (Tensor, Tensor)");
   m.def("jacobi_eigh_fused(Tensor a) -> (Tensor, Tensor)");
   m.def("tri_solve_lower(Tensor a, Tensor b) -> Tensor");
   m.def("tri_solve_upper(Tensor a, Tensor b) -> Tensor");
@@ -1274,6 +1306,7 @@ TORCH_LIBRARY_IMPL(linalg_tpc, HPU, m) {
   m.impl("lu_perm", lu_perm);
   m.impl("lu_solve", lu_solve);
   m.impl("jacobi_eigh", jacobi_eigh);
+  m.impl("chol_info", chol_info);
   m.impl("jacobi_eigh_fused", jacobi_eigh_fused);
   m.impl("tri_solve_lower", tri_solve_lower);
   m.impl("tri_solve_upper", tri_solve_upper);
@@ -2055,6 +2088,20 @@ def _sort(x, descending=False):
     key = torch.nan_to_num(x, nan=float("inf"), posinf=float("inf"), neginf=float("-inf"))
     order = internal_sort(key, -1, descending)[1]  # Gaudi's own sort: the key has no NaN
     return x.gather(-1, order), order
+
+
+def cholesky_ex(A, upper):
+    """Factor each selected triangle and return its first failed leading minor on Gaudi2."""
+    n = A.size(-1)
+    source = A if upper else A.mT
+    flat = _flat(source, A.shape[:-2], n, n)
+    _load()
+    columns, info = _call(torch.ops.linalg_tpc.chol_info, flat)
+    factor = columns.reshape(A.shape)
+    # LAPACK returns column-major factors for either UPLO. Rows of 'columns'
+    # hold the lower factor's columns, or the upper factor's rows.
+    factor = factor.mT.contiguous().mT if upper else factor.mT
+    return factor, info.reshape(A.shape[:-2]).to(torch.int32)
 
 
 def eigh(A, upper):
