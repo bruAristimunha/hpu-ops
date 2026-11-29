@@ -426,11 +426,11 @@ def inference(model, example_input, device="hpu"):
     Returns a callable wrapping the compiled model."""
     model = model.eval()
     for p in model.parameters():
-        p.requires_grad_(False)
+        p.requires_grad = False  # LazyLinear supports setting the flag before its first forward.
     compiled_model = compile(model, example_input, device=device, dynamic=False)
 
     def run(*args, **kwargs):
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             return compiled_model(*args, **kwargs)
 
     return run
