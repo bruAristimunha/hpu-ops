@@ -14,6 +14,8 @@ Export the attention setting for your Habana bridge before Python starts. It is 
 | 1.22 | `export PT_HPU_USE_ATEN_SDPA=0` |
 | 1.23+ (torch ≥ 2.8) | `with torch.nn.attention.sdpa_kernel([SDPBackend.OVERRIDEABLE]):` |
 
+On Gaudi2 with bridge 1.21.4, set `PT_HPU_FORCE_TANH_FOR_GELU=0` before the first HPU GELU when the model uses `nn.GELU()`. The bridge defaults to tanh for both values of PyTorch's `approximate` argument and caches the setting on first use. With the flag set to zero, the native kernel honors both `approximate="none"` and `approximate="tanh"`. On float32 inputs from −6 to 6, the maximum discrepancy from CPU exact GELU fell from 4.74e-4 to 9.54e-7 in the forward and from 9.46e-4 to 3.58e-7 in the weighted input gradient across eager, compiled and lazy execution. Full NeuroRVQ's maximum output discrepancy fell from 1.32e-3 to 9.54e-6 over batch sizes 16, 128, 32 and 16. [Reproducer](repro/gelu_exact.py)
+
 Then, before building or compiling the model:
 
 ```python
