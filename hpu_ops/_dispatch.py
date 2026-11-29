@@ -77,10 +77,12 @@ def tracing(*tensors):
     """True when ``torch.compile`` (Dynamo, or AOT autograd's fake and functional tensors, where
     ``torch.compiler.is_compiling()`` is False), a fake mode, or ``make_fx`` (a proxy mode, also on real tensors)
     is active on ``tensors``."""
-    if (torch._C._len_torch_dispatch_stack() == 0 and not torch.compiler.is_compiling()
+    if torch.compiler.is_compiling():
+        return True
+    if (torch._C._len_torch_dispatch_stack() == 0
             and all(type(t) is torch.Tensor and not torch._is_functional_tensor(t) for t in tensors)):
         return False
-    if (torch.compiler.is_compiling() or torch._guards.detect_fake_mode() is not None
+    if (torch._guards.detect_fake_mode() is not None
             or torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY) is not None):
         return True
     return any(is_fake(t) or torch._is_functional_tensor(t) or isinstance(t, FunctionalTensor)
