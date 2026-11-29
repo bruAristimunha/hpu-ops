@@ -5,6 +5,7 @@ uses tanh for both requested variants, and the second honors each variant.
 
     PT_HPU_LAZY_MODE=0 python3 repro/gelu_exact.py
     PT_HPU_LAZY_MODE=0 PT_HPU_FORCE_TANH_FOR_GELU=0 python3 repro/gelu_exact.py
+    PT_HPU_LAZY_MODE=0 python3 repro/gelu_exact.py --enable
 
 Add --compile for the HPU backend, or set PT_HPU_LAZY_MODE=1 for lazy mode.
 """
@@ -20,10 +21,16 @@ import torch.nn.functional as F
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--enable", action="store_true", help="call hpu_ops.enable() before reading the bridge setting")
     args = parser.parse_args()
     import habana_frameworks.torch.core as core
     from habana_frameworks.torch.hpu.metrics import metric_global
     from habana_frameworks.torch.internal import bridge_config
+
+    if args.enable:
+        import hpu_ops
+
+        hpu_ops.enable()
 
     lazy = os.getenv("PT_HPU_LAZY_MODE", "0") == "1"
     if args.compile and lazy:
