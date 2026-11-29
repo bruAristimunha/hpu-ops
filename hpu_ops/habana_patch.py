@@ -374,6 +374,97 @@ def patch_bf16_tanh_gelu(table=None, device_type="hpu"):
     return patch_tanh_gelu(table, device_type, dtypes=(torch.bfloat16,))
 
 
+def _interpolated_flip_axes(node, tensor, device_type):
+    """Return the validated PyTorch axes of a dense rank-three flip, or an empty tuple."""
+    dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dims")
+    value = _example_value(tensor)
+    result = _example_value(node)
+    if (not isinstance(value, torch.Tensor) or value.device.type != device_type or value.ndim != 3
+            or value.dtype not in (torch.float32, torch.bfloat16)
+            or not isinstance(result, torch.Tensor) or not result.is_contiguous()
+            or not isinstance(dims, (tuple, list)) or not all(isinstance(d, int) and -3 <= d < 3 for d in dims)):
+        return ()
+    axes = tuple(d % 3 for d in dims)
+    # Linear resize can exchange the channel and time axes. Keep batch-only reversals native.
+    if not any(axes) or len(set(axes)) != len(axes):
+        return ()
+    sizes = tuple(value.shape[d] for d in axes)
+    return axes if static(*sizes) and all(0 < n < 2**31 for n in sizes) else ()
+
+
+def rewrite_interpolated_flips(module, propagate, device_type="hpu"):
+    """Keep logical channel and time reversals in a static native linear-resize recipe."""
+    aten = torch.ops.aten
+    graph = module.graph
+    if not any(n.target in (aten.upsample_linear1d.default, aten.upsample_linear1d_backward.default) for n in graph.nodes):
+        return 0
+    indices = {}
+    changed = 0
+    for node in list(graph.nodes):
+        if node.target != aten.flip.default:
+            continue
+        source = node.args[0] if node.args else node.kwargs.get("self")
+        axes = _interpolated_flip_axes(node, source, device_type)
+        if not axes:
+            continue
+        value = _example_value(source)
+        with graph.inserting_before(node):
+            for axis in axes:
+                width = value.shape[axis]
+                key = (value.device, width)
+                if key not in indices:
+                    index = graph.call_function(aten.arange.start_step, (width - 1, -1, -1),
+                                                {"device": value.device, "dtype": torch.int64})
+                    propagate(value.new_empty((width,), dtype=torch.int64), index)
+                    indices[key] = index
+                args = (source, axis, indices[key])
+                if axis == axes[-1]:
+                    node.target = aten.index_select.default
+                    node.args = args
+                    node.kwargs = {}
+                else:
+                    source = graph.call_function(aten.index_select.default, args)
+                    propagate(value.new_empty(value.shape), source)
+        changed += 1
+        count("interpolated_flip")
+    if changed:
+        graph.lint()
+        module.recompile()
+    return changed
+
+
+def patch_interpolated_flips():
+    """Gaudi2 bridge 1.21.4 can reverse the wrong logical axis in a fused linear-resize recipe."""
+    torch_version, _, bridge = torch.__version__.partition("+hpu_")
+    if torch_version != "2.6.0" or bridge.partition("-")[0] != "1.21.4" or tpc.lazy_mode():
+        return _once(lambda: None)
+    from habana_frameworks.torch.dynamo.compile_backend import passes
+    from habana_frameworks.torch.dynamo.compile_backend._helpers.helpers import fill_propagated_tensor_metadata_to_node
+
+    original = passes.pass_compile_clusters
+    if getattr(original, "_hpu_ops_interpolated_flip", False):
+        return _once(lambda: None)
+
+    @functools.wraps(original)
+    def compile_clusters(ctx):
+        if not ctx.is_dynamic and tpc._gaudi2():
+            for node in ctx.graph_module.graph.nodes:
+                if node.op == "call_module":
+                    module = ctx.graph_module.get_submodule(node.target)
+                    if isinstance(module, torch.fx.GraphModule):
+                        rewrite_interpolated_flips(module, fill_propagated_tensor_metadata_to_node)
+        return original(ctx)
+
+    compile_clusters._hpu_ops_interpolated_flip = True
+    passes.pass_compile_clusters = compile_clusters
+
+    def undo():
+        if passes.pass_compile_clusters is compile_clusters:
+            passes.pass_compile_clusters = original
+
+    return _once(undo)
+
+
 def _activated_pad_grad(node):
     """The derivative of the ELU or scale before SEANet's reflection-padded convolution."""
     aten = torch.ops.aten
