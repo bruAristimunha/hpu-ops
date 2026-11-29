@@ -383,12 +383,17 @@ def compile(model, example_input, device="hpu", dynamic=False):
     if not params or any(p.device.type == "cpu" for p in params):
         materialize(model, example_input)
     model = model.to(device)
-    if dynamic:
-        warnings.warn("hpu_ops.compile: on Habana bridge 1.21.4, changing the batch size "
-                      "under dynamic=True can produce incorrect Conv2d values or fail during "
-                      "backward (#42). Use dynamic=False for those workloads.", stacklevel=2)
+    backend = "hpu_backend"
+    if dynamic is not False:
+        from . import habana_patch
+
+        backend = habana_patch.dynamic_compile_backend()
+        if dynamic and backend != "hpu_backend":
+            warnings.warn("hpu_ops.compile: some training graphs on Habana bridge 1.21.4 "
+                          "have failed during backward after a batch-size change (#42). "
+                          "Use dynamic=False if training these graphs.", stacklevel=2)
     torch._dynamo.reset()  # global: other compiled models in the process recompile on next call
-    return torch.compile(model, backend="hpu_backend", dynamic=dynamic)
+    return torch.compile(model, backend=backend, dynamic=dynamic)
 
 
 def compile_children(model, example_input=None, device="hpu", depth=1, match=None):
