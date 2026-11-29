@@ -280,6 +280,8 @@ Measured in one session on one pod (Gaudi2, bridge 1.21.4, BNCI2014_001), `tests
 
 Model gradients against CPU float64 (`tests/model_parity.py --parts grads`, 21 models, batch 32): in eager mode 20 of 21 within `max(1e-3, 10x CPU float32)`, all at most 2.2x `origin/main`'s error (SPDNet's BiMap weight 5.9e-5, `origin/main` 8.2e-5); Green errors as on `origin/main` (hpu-complex #4). In lazy mode the same 9 models fail with the same errors on `origin/main` and on this branch with or without the `eigh` kernel: a lazy-mode gap outside these kernels.
 
+`tests/model_parity.py --parts compile` compares compiled and eager HPU loss and parameter gradients. Each model starts with a fresh Dynamo cache. The result records captured and executed forward fragments in `dynamo_graphs` and actual HPU recipe launches in `recipe_launches.forward` and `recipe_launches.backward`. A passing row requires an executed forward fragment, at least one device recipe in each phase, relative loss error at most 1e-4, and all gradient errors at most 1e-3. A backend can return an eager callable for a captured graph, so its wrapper can run with zero device recipes.
+
 ### Choosing a mode: eager, eager + `torch.compile`, lazy
 
 Same pod (Gaudi2, bridge 1.21.4, BNCI2014_001), batch 32, ms per training step (forward, backward, Adam; `torch.compile(model, backend="hpu_backend")` around the forward, Adam eager), two runs per mode, interleaved eager / compile / lazy (`tests/linalg_steps.py [--compile]`). Warm-up: the first five steps, in s, where compilation happens. 0 CPU fallbacks per step in every run.

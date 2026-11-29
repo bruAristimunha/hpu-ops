@@ -136,20 +136,40 @@ def test_model_parity_executes_a_graph_for_each_model(monkeypatch):
     monkeypatch.setattr(parity, "HPU", torch.device("cpu"))
     monkeypatch.setattr(parity, "sync", lambda: None)
     submitted, executions = Counter(), Counter()
+    bridge = ModuleType("habana_frameworks.torch.dynamo.compile_backend")
+    recipes = SimpleNamespace(graph_launch=lambda: None)
+    bridge._recipe_compiler_C = recipes
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+
+    class CPURecipe(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            recipes.graph_launch()
+            ctx.backward_recipe = name != "eager_backward"
+            return x
+
+        @staticmethod
+        def backward(ctx, grad):
+            if ctx.backward_recipe:
+                recipes.graph_launch()
+            return grad
 
     def backend(graph, inputs):
         submitted[name] += 1
 
         def run(*args):
             executions[name] += 1
-            return graph(*args)
+            output = graph(*args)
+            if name == "eager_graph":
+                return output
+            return tuple(CPURecipe.apply(t) for t in output)
 
         return run
 
     backend._tags = ()  # Dynamo lists registered backends by these tags.
     monkeypatch.setitem(registry._BACKENDS, "hpu_backend", None)
     monkeypatch.setitem(registry._COMPILER_FNS, "hpu_backend", backend)
-    sizes = {"small": 2, "medium": 3, "large": 5, "disabled": 7}
+    sizes = {"small": 2, "medium": 3, "large": 5, "disabled": 7, "eager_graph": 9, "eager_backward": 11}
 
     class Model(torch.nn.Module):
         def __init__(self, width):
@@ -177,7 +197,9 @@ def test_model_parity_executes_a_graph_for_each_model(monkeypatch):
         torch.compiler.reset()
 
     observed = {name: (row["status"], executions[name]) for name, row in rows.items()}
-    assert observed == {"small": ("ok", 1), "medium": ("ok", 1), "large": ("ok", 1), "disabled": ("fail", 0)}
-    for name in ("small", "medium", "large"):
+    assert observed == {"small": ("ok", 1), "medium": ("ok", 1), "large": ("ok", 1), "disabled": ("fail", 0),
+                        "eager_graph": ("fail", 1), "eager_backward": ("fail", 1)}
+    for name in sizes:
         assert rows[name]["dynamo_graphs"] == {"captured": submitted[name], "executed": executions[name]}
-    assert rows["disabled"]["dynamo_graphs"] == {"captured": 0, "executed": 0}
+        assert rows[name]["recipe_launches"] == {"forward": int(name not in ("disabled", "eager_graph")),
+                                                 "backward": int(name in ("small", "medium", "large"))}

@@ -14,8 +14,9 @@ four parts, each in its own try/except so a failure is a RESULT row and not a cr
            loss curve contains a non-finite value or the HPU ends above 1.5 x the CPU loss. The ``final_within_5pct`` field
            records the 5% criterion.
   compile  One compiled forward and backward against eager HPU (loss 1e-4 relative, grads 1e-3). Each model starts
-           with a fresh Dynamo cache. At least one forward graph fragment must execute through the HPU backend.
-           ``dynamo_graphs`` reports capture and execution counts. An unregistered backend gives ``unavailable``.
+           with a fresh Dynamo cache. The forward must execute a graph through the HPU backend, and the forward
+           and backward must each launch a device recipe. The result records both kinds of evidence.
+           An unregistered backend gives ``unavailable``.
 All variants of a model start from one CPU build (same seed), converted to the target device and dtype, so the weights
 are identical by construction. grads, train and compile set dropout probabilities to 0, since the HPU and CPU random
 streams differ. For models with ``fixed_input`` or ``fit_graph``, both run once on the float32 CPU model before the
@@ -147,11 +148,13 @@ def on_hpu(t):
     return t.device.type == HPU.type
 
 
-def fwd_bwd(model, xb, yb, dtype=torch.float32):
+def fwd_bwd(model, xb, yb, dtype=torch.float32, *, after_forward=None):
     """One forward and backward; the loss as a Python float (read after the sync)."""
     model.zero_grad(set_to_none=True)
     with default_dtype(dtype):
         loss = forward_loss(model, xb, yb)
+        if after_forward is not None:
+            after_forward()
         loss.backward()
     if on_hpu(xb):
         sync()
@@ -348,6 +351,12 @@ def hpu_backend_available():
 def part_compile(name, ctx):
     if not hpu_backend_available():
         return {"status": "unavailable", "reason": "hpu_backend is not registered with torch._dynamo"}
+    try:
+        from habana_frameworks.torch.dynamo.compile_backend import _recipe_compiler_C as recipes
+        launch = recipes.graph_launch
+    except (ImportError, AttributeError):
+        return {"status": "error", "reason": "The registered HPU backend does not expose the device recipe launch hook"}
+
     eager, xin, _ = make(name, ctx, HPU)
     xs, ys = batches(ctx, xin, HPU)
     le = fwd_bwd(eager, xs[0], ys[0])
@@ -368,20 +377,40 @@ def part_compile(name, ctx):
         return execute
 
     compiled = torch.compile(base, backend=count_backend, dynamic=False)
+    phase = "forward"
+    recipe_launches = {"forward": 0, "backward": 0}
+
+    def begin_backward():
+        nonlocal phase
+        phase = "backward"
+
+    def count_launch(*args, **kwargs):
+        out = launch(*args, **kwargs)
+        recipe_launches[phase] += 1
+        return out
+
     t = time.perf_counter()
-    lc = fwd_bwd(compiled, xs[0], ys[0])
+    recipes.graph_launch = count_launch
+    try:
+        lc = fwd_bwd(compiled, xs[0], ys[0], after_forward=begin_backward)
+    finally:
+        recipes.graph_launch = launch
     compile_s = round(time.perf_counter() - t, 2)
     ge, gc_ = grads_of(eager), grads_of(base)
     errs = rel_errs(gc_, ge, abs_floor(ge))
     failed = sorted(n for n in errs if not errs[n] <= COMPILE_GRAD_TOL)
     loss_err = rel(lc, le)
-    ok = graphs["executed"] > 0 and not failed and loss_err <= COMPILE_LOSS_TOL
+    ok = graphs["executed"] > 0 and all(recipe_launches.values()) and not failed and loss_err <= COMPILE_LOSS_TOL
     row = {"status": "ok" if ok else "fail", "compile_s": compile_s, "loss_eager": le, "loss_compiled": lc,
-           "dynamo_graphs": graphs, "loss_rel_err": loss_err, "n_params": len(errs), "n_failed": len(failed),
+           "dynamo_graphs": graphs, "recipe_launches": recipe_launches, "loss_rel_err": loss_err,
+           "n_params": len(errs), "n_failed": len(failed),
            "failed": [{"param": n, "rel_err": errs[n]} for n in failed[:10]],
            "worst": sorted(errs.values(), key=lambda v: -(v if v == v else math.inf))[:3]}
     if not graphs["executed"]:
         row["reason"] = "No compiled forward graph executed for this model"
+    elif not all(recipe_launches.values()):
+        missing = [phase for phase, count in recipe_launches.items() if count == 0]
+        row["reason"] = "No device recipe launched in " + " or ".join(missing)
     return row
 
 
