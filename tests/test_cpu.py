@@ -854,6 +854,25 @@ def test_addmm_zero_alpha_preserves_native_nonfinite_handling():
     torch.testing.assert_close(actual, expected, equal_nan=True)
 
 
+@pytest.mark.parametrize("op", [torch.addmm, torch.baddbmm])
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("beta", [1.0, -(2.0**-150)])
+def test_addmm_nonzero_alpha_rounded_to_zero(op, inference, beta):
+    # Reduced ATen still evaluates the matrix product when a nonzero Python scalar
+    # rounds to zero in float32. A nonfinite product therefore propagates NaN.
+    dtype = torch.bfloat16
+    left = torch.tensor([[1.0], [float("inf")]], dtype=dtype)
+    right = torch.tensor([[1.0, float("inf")]], dtype=dtype)
+    bias = torch.tensor([[1.0, 3.0], [float("nan"), 4.0]], dtype=dtype)
+    if op is torch.baddbmm:
+        bias, left, right = (v.unsqueeze(0) for v in (bias, left, right))
+    with torch.inference_mode(inference):
+        expected = op(bias, left, right, alpha=2.0**-150, beta=beta)
+        with cpu_as_hpu(composite.install_addmm):
+            actual = op(bias, left, right, alpha=2.0**-150, beta=beta)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
 def test_mm_checks_inner_dimensions_before_allocating_output():
     # The zero-element inputs need no storage. The invalid product's output size would overflow.
     left = torch.empty(2**62, 0)

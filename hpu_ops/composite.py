@@ -430,10 +430,29 @@ def _matrix_opmath(op, first, *others, **kwargs):
         return op(first.to(dtype), *(t.to(dtype) for t in others), **kwargs).to(first.dtype)
 
 
+_HALF_MIN_FLOAT32 = 2.0**-150  # halfway between zero and the smallest float32 subnormal
+
+
+def _reduced_addmm(op, bias, left, right, beta=1, alpha=1):
+    # A nonzero alpha that rounds to float32 zero still multiplies the product in
+    # reduced ATen, including 0 * inf. FP32 GEMM may return only the bias instead.
+    if (isinstance(alpha, float) and 0 < abs(alpha) <= _HALF_MIN_FLOAT32
+            and bias.dtype in REDUCED and not isinstance(beta, complex)):
+        with torch.autocast(bias.device.type, enabled=False):
+            wide_bias = bias.float()
+            # The neutral GEMM checks the matrix/bias shapes and retains a zero
+            # derivative for the bias when its scaled values must be ignored.
+            product = op(wide_bias, left.float(), right.float(), beta=0) * alpha
+            if abs(beta) <= _HALF_MIN_FLOAT32:
+                return product.to(bias.dtype)
+            return (wide_bias * beta + product).to(bias.dtype)
+    return _matrix_opmath(op, bias, left, right, beta=beta, alpha=alpha)
+
+
 def addmm_reduced(input, mat1, mat2, beta=1, alpha=1):
     """Compute addmm or batched addmm in float32 for 16-bit inputs, rounding once after the add."""
     op = aten.baddbmm.default if mat1.ndim == 3 else aten.addmm.default
-    return _matrix_opmath(op, input, mat1, mat2, beta=beta, alpha=alpha)
+    return _reduced_addmm(op, input, mat1, mat2, beta=beta, alpha=alpha)
 
 
 def mm_reduced(mat1, mat2):
@@ -454,7 +473,7 @@ def _baddbmm_backend(fallback):
     def backend(bias, left, right, beta=1, alpha=1):
         dtype = bias.dtype
         if (torch.is_inference_mode_enabled() and dtype == left.dtype == right.dtype
-                and (dtype == torch.float32 or (dtype in REDUCED and beta != 0 and alpha != 0))
+                and (dtype == torch.float32 or (dtype in REDUCED and beta != 0 and abs(alpha) > _HALF_MIN_FLOAT32))
                 and bias.layout == left.layout == right.layout == torch.strided
                 and bias.device == left.device == right.device and bias.ndim == left.ndim == right.ndim == 3
                 and bias.shape[:2] == left.shape[:2] and right.shape == (left.size(0), left.size(2), bias.size(2))):
@@ -472,8 +491,10 @@ def _baddbmm_backend(fallback):
 
 
 def _install_matrix_op(device_type, op, name, takes):
+    compute = _reduced_addmm if name == "addmm" else _matrix_opmath
+
     def reduced(*tensors, **kwargs):
-        return _matrix_opmath(op, *tensors, **kwargs)
+        return compute(op, *tensors, **kwargs)
 
     # The structured backend validates the inputs and sizes the output before calling the device's .out kernel.
     backend = _kernel(op, name, reduced, takes, DispatchKey.CompositeExplicitAutogradNonFunctional)
