@@ -21,6 +21,8 @@ extern const char _binary___tri_solve_upper_unit_f32_gaudi2_o_start[];
 extern const char _binary___tri_solve_upper_unit_f32_gaudi2_o_end[];
 extern const char _binary___jacobi_eigh_refine_f32_gaudi2_o_start[];
 extern const char _binary___jacobi_eigh_refine_f32_gaudi2_o_end[];
+extern const char _binary___jacobi_eigh_fused_f32_gaudi2_o_start[];
+extern const char _binary___jacobi_eigh_fused_f32_gaudi2_o_end[];
 extern const char _binary___gj_large2_f32_gaudi2_o_start[];
 extern const char _binary___gj_large2_f32_gaudi2_o_end[];
 extern const char _binary___gj_large3_f32_gaudi2_o_start[];
@@ -141,6 +143,7 @@ const char* kSolve = "gj_solve_f32_gaudi2";
 const char* kInv = "gj_inv_f32_gaudi2";  // the same source with -DIDENTITY_B: A alone, B is the identity
 const char* kEigh = "jacobi_eigh_f32_gaudi2";
 const char* kEighRefine = "jacobi_eigh_refine_f32_gaudi2";
+const char* kEighFused = "jacobi_eigh_fused_f32_gaudi2";
 const char* kBig = "jacobi_big_f32_gaudi2";
 const char* kBigRefine = "jacobi_big_refine_f32_gaudi2";
 constexpr uint64_t kMaxBigN = 128;  // rows of jacobi_big (VA = 1, 2)
@@ -595,9 +598,12 @@ tpc_lib_api::GlueCodeReturn ceig_big_defs(tpc_lib_api::HabanaKernelParams* in,
     return copy_elf(out, _binary___ceig_big_f32_gaudi2_o_start, _binary___ceig_big_f32_gaudi2_o_end);
 }
 
+enum class EighPass { initial, refine, fused };
+
 tpc_lib_api::GlueCodeReturn eigh_defs(tpc_lib_api::HabanaKernelParams* in, tpc_lib_api::HabanaKernelInstantiation* out,
-                                       bool refine)
+                                       EighPass pass)
 {
+    const bool refine = pass == EighPass::refine;
     const unsigned inputs = refine ? 2 : 1;
     if (in->inputTensorNr != inputs)
     {
@@ -618,7 +624,8 @@ tpc_lib_api::GlueCodeReturn eigh_defs(tpc_lib_api::HabanaKernelParams* in, tpc_l
     }
     const uint64_t n = in->inputTensors[0].geometry.maxSizes[0];
     const uint64_t batch = in->inputTensors[0].geometry.maxSizes[2];
-    if (n > kMaxEighN || in->inputTensors[0].geometry.maxSizes[1] != n ||
+    if (n > kMaxEighN || (pass == EighPass::fused && (n < 2 || n > 16)) ||
+        in->inputTensors[0].geometry.maxSizes[1] != n ||
         (refine && (in->inputTensors[1].geometry.maxSizes[0] != n || in->inputTensors[1].geometry.maxSizes[1] != n ||
                     in->inputTensors[1].geometry.maxSizes[2] != batch)))
     {
@@ -649,6 +656,11 @@ tpc_lib_api::GlueCodeReturn eigh_defs(tpc_lib_api::HabanaKernelParams* in, tpc_l
     full_dim(pv, 0, n);
     full_dim(pv, 1, n);
     batch_dim(pv, 2);
+    if (pass == EighPass::fused)
+    {
+        return copy_elf(out, _binary___jacobi_eigh_fused_f32_gaudi2_o_start,
+                        _binary___jacobi_eigh_fused_f32_gaudi2_o_end);
+    }
     return refine ? copy_elf(out, _binary___jacobi_eigh_refine_f32_gaudi2_o_start,
                              _binary___jacobi_eigh_refine_f32_gaudi2_o_end)
                   : copy_elf(out, _binary___jacobi_eigh_f32_gaudi2_o_start, _binary___jacobi_eigh_f32_gaudi2_o_end);
@@ -1262,7 +1274,7 @@ extern "C" {
 tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId deviceId, uint32_t* kernelCount,
                                            tpc_lib_api::GuidInfo* guids)
 {
-    const uint32_t count = deviceId == tpc_lib_api::DEVICE_ID_GAUDI2 ? 38 : 0;
+    const uint32_t count = deviceId == tpc_lib_api::DEVICE_ID_GAUDI2 ? 39 : 0;
     if (guids != nullptr && count)
     {
         strcpy(guids[0].name, kSolve);
@@ -1303,6 +1315,7 @@ tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId deviceId, uint3
         strcpy(guids[35].name, kCQrR);
         strcpy(guids[36].name, kCEigBig);
         strcpy(guids[37].name, kCEigvalsBig);
+        strcpy(guids[38].name, kEighFused);
     }
     if (kernelCount != nullptr)
     {
@@ -1324,11 +1337,15 @@ tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(tpc_lib_api::HabanaKernelParams
     }
     if (strcmp(params->guid.name, kEigh) == 0)
     {
-        return eigh_defs(params, instance, false);
+        return eigh_defs(params, instance, EighPass::initial);
+    }
+    if (strcmp(params->guid.name, kEighFused) == 0)
+    {
+        return eigh_defs(params, instance, EighPass::fused);
     }
     if (strcmp(params->guid.name, kEighRefine) == 0)
     {
-        return eigh_defs(params, instance, true);
+        return eigh_defs(params, instance, EighPass::refine);
     }
     if (strcmp(params->guid.name, kBig) == 0)
     {

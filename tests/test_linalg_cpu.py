@@ -2670,6 +2670,33 @@ def test_tpc_eigh_two_pass_refine_contract(monkeypatch, upper):
     torch.testing.assert_close(V @ torch.diag_embed(w) @ V.mT, S, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("n,batch,packed", [(7, 128, False), (8, 127, False), (8, 128, True),
+                                      (16, 129, True), (17, 129, False)])
+def test_tpc_eigh_packing_threshold(monkeypatch, n, batch, packed):
+    """Both public paths sort the unsorted rows and eigenvalues using the same permutation."""
+    calls = []
+    values = torch.arange(n, 0, -1, dtype=torch.float32).expand(batch, n)
+    source = torch.diag_embed(values)
+    rows = torch.eye(n).expand(batch, n, n)
+
+    def kernel(name):
+        def run(matrix, *vectors):
+            calls.append(name)
+            torch.testing.assert_close(matrix, source)
+            if vectors:
+                assert vectors[0] is rows
+            return values, rows
+        return run
+
+    monkeypatch.setattr(tpc, "_eigh_op", lambda: kernel("first"))
+    monkeypatch.setattr(tpc, "_eigh_refine_op", lambda: kernel("refine"))
+    monkeypatch.setattr(tpc, "_eigh_fused_op", lambda: kernel("packed"))
+    w, v = tpc.eigh(source, upper=True)
+    assert calls == (["packed"] if packed else ["first", "refine"])
+    torch.testing.assert_close(w, values.flip(-1))
+    torch.testing.assert_close((v * w.unsqueeze(-2)) @ v.mT, source)
+
+
 @pytest.mark.parametrize("n", [3, 8, 22])
 def test_generic_singular_triangle_is_non_finite(monkeypatch, n):
     """A zero diagonal entry, nonzero entries below it: substitution divides by it, so that element is non-finite."""
