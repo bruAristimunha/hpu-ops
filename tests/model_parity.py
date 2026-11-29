@@ -11,8 +11,9 @@ four parts, each in its own try/except so a failure is a RESULT row and not a cr
            would otherwise dominate). A parameter fails when rel_err > max(1e-3, 10 x rel_err_cpu32) or is non-finite.
   train    ``--steps`` Adam steps, fixed seed, same data order, on the HPU and on the CPU in float32. Fails when the HPU
            curve has a NaN or ends above 1.5 x the CPU loss; ``final_within_5pct`` records the 5% criterion.
-  compile  torch.compile(model, backend="hpu_backend", dynamic=False): one fwd+bwd against eager HPU (loss 1e-4
-           relative, grads 1e-3). ``unavailable`` (not a failure) when the backend is not registered.
+  compile  One compiled forward and backward against eager HPU (loss 1e-4 relative, grads 1e-3). Each model starts
+           with a fresh Dynamo cache. At least one forward graph fragment must execute through the HPU backend.
+           ``dynamo_graphs`` reports capture and execution counts. An unregistered backend gives ``unavailable``.
 All variants of a model start from one CPU build (same seed), converted to the target device and dtype, so the weights
 are identical by construction. grads, train and compile set dropout probabilities to 0, since the HPU and CPU random
 streams differ. For models with ``fixed_input`` or ``fit_graph``, both run once on the float32 CPU model before the
@@ -336,7 +337,22 @@ def part_compile(name, ctx):
     xs, ys = batches(ctx, xin, HPU)
     le = fwd_bwd(eager, xs[0], ys[0])
     base, _, _ = make(name, ctx, HPU)
-    compiled = torch.compile(base, backend="hpu_backend", dynamic=False)
+    torch.compiler.reset()
+    hpu_backend = torch._dynamo.lookup_backend("hpu_backend")
+    graphs = {"captured": 0, "executed": 0}
+
+    def count_backend(graph, inputs):
+        run_graph = hpu_backend(graph, inputs)
+        graphs["captured"] += 1
+
+        def execute(*args, **kwargs):
+            out = run_graph(*args, **kwargs)
+            graphs["executed"] += 1
+            return out
+
+        return execute
+
+    compiled = torch.compile(base, backend=count_backend, dynamic=False)
     t = time.perf_counter()
     lc = fwd_bwd(compiled, xs[0], ys[0])
     compile_s = round(time.perf_counter() - t, 2)
@@ -344,11 +360,14 @@ def part_compile(name, ctx):
     errs = rel_errs(gc_, ge, abs_floor(ge))
     failed = sorted(n for n in errs if not errs[n] <= COMPILE_GRAD_TOL)
     loss_err = rel(lc, le)
-    ok = not failed and loss_err <= COMPILE_LOSS_TOL
-    return {"status": "ok" if ok else "fail", "compile_s": compile_s, "loss_eager": le, "loss_compiled": lc,
-            "loss_rel_err": loss_err, "n_params": len(errs), "n_failed": len(failed),
-            "failed": [{"param": n, "rel_err": errs[n]} for n in failed[:10]],
-            "worst": sorted(errs.values(), key=lambda v: -(v if v == v else math.inf))[:3]}
+    ok = graphs["executed"] > 0 and not failed and loss_err <= COMPILE_LOSS_TOL
+    row = {"status": "ok" if ok else "fail", "compile_s": compile_s, "loss_eager": le, "loss_compiled": lc,
+           "dynamo_graphs": graphs, "loss_rel_err": loss_err, "n_params": len(errs), "n_failed": len(failed),
+           "failed": [{"param": n, "rel_err": errs[n]} for n in failed[:10]],
+           "worst": sorted(errs.values(), key=lambda v: -(v if v == v else math.inf))[:3]}
+    if not graphs["executed"]:
+        row["reason"] = "No compiled forward graph executed for this model"
+    return row
 
 
 PART_FNS = {"sweep": part_sweep, "grads": part_grads, "train": part_train, "compile": part_compile}
