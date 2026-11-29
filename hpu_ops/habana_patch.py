@@ -1,4 +1,4 @@
-"""Patches for Habana backend bugs that cannot be reached from the dispatcher (#63, #121).
+"""Patches for Habana backend bugs that cannot be reached from the dispatcher.
 
 - ``recipe_compiler.get_input_symbolic`` (#63, dynamic compile only) indexes
   ``input_node.meta["output_strides"]`` on every placeholder, but
@@ -21,13 +21,16 @@
   inside those decompositions fixes compiled forward, backward, in-place functionalization,
   ``no_grad``, ``inference_mode``, and dynamic shapes while leaving contiguous zero-offset
   inputs zero-overhead.
+- Compiled inference on BrainModule retains ``aten.glu.default`` after Conv1d. Synapse rejects
+  the recipe for a channel-axis split. The compiler table uses the same channel gate as the
+  autograd and lazy paths for supported three-dimensional tensors.
 """
 import functools
 
 import torch
 import torch.utils._pytree as pytree
 
-from ._dispatch import _once, count
+from ._dispatch import _once, count, static
 
 _PATCHED = False
 _AS_STRIDED_DECOMP_OPS = (
@@ -98,6 +101,15 @@ def wrap_as_strided_decomp(original, name, device_type="hpu"):
     return wrapped
 
 
+def _backend_decompositions():
+    try:
+        from habana_frameworks.torch.dynamo.compile_backend import decomposition
+    except ImportError:
+        return None
+    table = getattr(decomposition, "hpu_backend_decompositions_common", None)
+    return table if isinstance(table, dict) else None
+
+
 def patch_as_strided_decompositions(table=None, device_type="hpu"):
     """Patch Habana's ``as_strided``-based compile decompositions (``aten.unfold.default`` and
     ``aten.diagonal.default``) in place so non-contiguous or offset inputs are materialized
@@ -107,12 +119,8 @@ def patch_as_strided_decompositions(table=None, device_type="hpu"):
     ``hpu_backend_decompositions_common`` in place (a no-op off a Habana stack).
     """
     if table is None:
-        try:
-            from habana_frameworks.torch.dynamo.compile_backend import decomposition
-        except ImportError:
-            return _once(lambda: None)
-        table = getattr(decomposition, "hpu_backend_decompositions_common", None)
-        if not isinstance(table, dict):
+        table = _backend_decompositions()
+        if table is None:
             return _once(lambda: None)
 
     originals = {}
@@ -130,5 +138,32 @@ def patch_as_strided_decompositions(table=None, device_type="hpu"):
         for op, fn in originals.items():
             if table.get(op) is installed[op]:
                 table[op] = fn
+
+    return _once(undo)
+
+
+def patch_channel_glu_decomposition(table=None, device_type="hpu"):
+    """Fill Habana's missing channel GLU decomposition for compiled inference on Conv1d outputs."""
+    from .composite import glu
+
+    if table is None:
+        table = _backend_decompositions()
+    op = torch.ops.aten.glu.default
+    if table is None or op in table:
+        return _once(lambda: None)
+
+    def channel_glu(self, dim=-1):
+        if (self.device.type == device_type and self.layout == torch.strided and self.ndim == 3
+                and dim in (1, -2) and self.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                and static(self.shape[1]) and self.shape[1] % 2 == 0):
+            count("glu_compile")
+            return glu(self, dim)
+        return NotImplemented  # let the tracer retain the native op and its argument checks
+
+    table[op] = channel_glu
+
+    def undo():
+        if table.get(op) is channel_glu:
+            del table[op]
 
     return _once(undo)
