@@ -257,6 +257,35 @@ def install_roll(device_type):
         op, "roll_zero", roll_unshifted, _roll_takes, DispatchKey.Autograd))])
 
 
+def _circular_height_takes(self, pad):
+    if (self.ndim != 4 or self.layout != torch.strided or self.dtype != torch.float32
+            or not self.requires_grad or not torch.is_grad_enabled() or len(pad) != 4 or tracing(self)):
+        return False
+    left, right, top, bottom = pad
+    height = self.shape[-2]
+    return (static(left, right, top, bottom, height) and left == right == 0
+            and 0 <= top <= height and 0 <= bottom <= height and top + bottom > 0)
+
+
+def _circular_height(self, pad):
+    top, bottom = pad[2:]
+    before = self.narrow(-2, self.shape[-2] - top, top)
+    after = self.narrow(-2, 0, bottom)
+    # ATen creates a contiguous result even for channels-last or strided input.
+    return torch.cat((before, self, after), dim=-2).contiguous()
+
+
+def install_circular_height(device_type):
+    """Wrap the height of a differentiable FP32 input with slice gradients in eager mode."""
+    from . import tpc
+
+    if tpc.lazy_mode() or (device_type == "hpu" and not tpc._gaudi2()):
+        return lambda: None
+    op = aten._pad_circular.default
+    return register_kernels(device_type, [(op, "Autograd{}", _kernel(
+        op, "circular_pad_height", _circular_height, _circular_height_takes, DispatchKey.CompositeImplicitAutograd))])
+
+
 def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
               enable_gqa=False):
     """``scaled_dot_product_attention`` as matmul/softmax/matmul (torch's math decomposition),
