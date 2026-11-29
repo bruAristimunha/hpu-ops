@@ -754,6 +754,27 @@ def test_sdpa_math_matches_aten_eager_inference_and_gradients():
     torch.testing.assert_close(inferred, causal, atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("magnitude,scale", [(1e19, None), (1e19, -0.25), (1e19, 0.0), (1e-25, 1e50)])
+def test_sdpa_math_scales_query_and_key_before_matmul(dtype, magnitude, scale):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.full((1, 1, 1, 4), magnitude, dtype=dtype).requires_grad_()
+    k = torch.cat([q.detach(), -q.detach()], dim=-2).requires_grad_()
+    v = torch.tensor([[[[1.0, 2.0], [4.0, -1.0]]]], dtype=dtype).requires_grad_()
+    grad = torch.tensor([[[[1.0, -0.25]]]], dtype=dtype)
+    with sdpa_kernel(SDPBackend.MATH):
+        expected = F.scaled_dot_product_attention(q, k, v, scale=scale)
+        grads = torch.autograd.grad(expected, (q, k, v), grad)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        result = F.scaled_dot_product_attention(q, k, v, scale=scale)
+        actual = torch.autograd.grad(result, (q, k, v), grad)
+        assert calls["sdpa"] == 1
+    torch.testing.assert_close(result, expected)
+    for value, reference in zip(actual, grads):
+        torch.testing.assert_close(value, reference)
+
+
 def test_sdpa_math_gqa_and_declines():
     torch.manual_seed(0)
     q = torch.randn(1, 4, 5, 8)
