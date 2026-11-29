@@ -876,9 +876,8 @@ def test_full_precision_addmm_only_computes_the_requested_product(op, shape):
     assert "aten::matmul" not in {event.key for event in profile.key_averages()}
 
 
-@pytest.mark.parametrize("lazy", [False, True])
-def test_baddbmm_full_bias_inference_copies(monkeypatch, lazy):
-    monkeypatch.setattr(hpu_ops.tpc, "lazy_mode", lambda: lazy)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_baddbmm_full_bias_inference_copies(dtype):
     op = torch.ops.aten.baddbmm
     bias, left, right = (torch.randn(*shape) for shape in ((2, 3, 5), (2, 3, 4), (2, 4, 5)))
     kwargs = dict(beta=-4.775, alpha=2.0315)
@@ -889,14 +888,12 @@ def test_baddbmm_full_bias_inference_copies(monkeypatch, lazy):
         return value, sum(e.count for e in prof.key_averages() if e.key == "aten::copy_")
 
     with torch.inference_mode():
-        if lazy:
-            key = torch._C.DispatchKey.CompositeExplicitAutogradNonFunctional
-            expected, copies = profile(lambda: op.default._op_dk(key, bias, left, right, **kwargs))
-        else:
-            out = torch.empty_like(bias)
-            expected, copies = profile(lambda: op.out(bias, left, right, out=out, **kwargs))
-        with cpu_as_hpu(composite.install_addmm):
+        bias, left, right = (t.to(dtype) for t in (bias, left, right))
+        out = torch.empty_like(bias, dtype=torch.float32)
+        expected, copies = profile(lambda: op.out(bias.float(), left.float(), right.float(), out=out, **kwargs).to(dtype))
+        with cpu_as_hpu(composite.install_addmm) as calls:
             actual, actual_copies = profile(lambda: torch.baddbmm(bias, left, right, **kwargs))
+            assert calls["addmm"] == int(dtype != torch.float32)
     torch.testing.assert_close(actual, expected)
     assert actual_copies == copies
 

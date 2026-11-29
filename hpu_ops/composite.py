@@ -450,31 +450,35 @@ def _mm_takes(mat1, mat2):
     return mat1.dtype in REDUCED and mat2.dtype == mat1.dtype
 
 
-def _baddbmm_eager_backend(fallback):
-    def backend(bias, left, right, **kwargs):
-        if (torch.is_inference_mode_enabled() and bias.dtype == left.dtype == right.dtype == torch.float32
+def _baddbmm_backend(fallback):
+    def backend(bias, left, right, beta=1, alpha=1):
+        dtype = bias.dtype
+        if (torch.is_inference_mode_enabled() and dtype == left.dtype == right.dtype
+                and (dtype == torch.float32 or (dtype in REDUCED and beta != 0 and alpha != 0))
                 and bias.layout == left.layout == right.layout == torch.strided
                 and bias.device == left.device == right.device and bias.ndim == left.ndim == right.ndim == 3
                 and bias.shape[:2] == left.shape[:2] and right.shape == (left.size(0), left.size(2), bias.size(2))):
-            # The structured baddbmm copies a full bias before the device's out kernel reads it again.
+            # With a full bias the output shape is known. The structured kernel would copy
+            # the bias into the result before the device's out kernel reads it again.
+            if dtype in REDUCED:
+                count("addmm")
+                bias, left, right = bias.float(), left.float(), right.float()
             with torch._C._AutoDispatchBelowADInplaceOrView():
                 out = torch.empty_like(bias, memory_format=torch.contiguous_format)
-                return aten.baddbmm.out(bias, left, right, **kwargs, out=out)
-        return fallback(bias, left, right, **kwargs)
+                return aten.baddbmm.out(bias, left, right, beta=beta, alpha=alpha, out=out).to(dtype)
+        return fallback(bias, left, right, beta=beta, alpha=alpha)
 
     return backend
 
 
 def _install_matrix_op(device_type, op, name, takes):
-    from . import tpc
-
     def reduced(*tensors, **kwargs):
         return _matrix_opmath(op, *tensors, **kwargs)
 
     # The structured backend validates the inputs and sizes the output before calling the device's .out kernel.
     backend = _kernel(op, name, reduced, takes, DispatchKey.CompositeExplicitAutogradNonFunctional)
-    if op is aten.baddbmm.default and not tpc.lazy_mode():
-        backend = _baddbmm_eager_backend(backend)
+    if op is aten.baddbmm.default:
+        backend = _baddbmm_backend(backend)
     # AOT decomposes through Autograd. A traced addmm kernel would redispatch into itself (#112).
     return chain([
         register_kernels(device_type, [(op, "Autograd{}", _kernel(op, name, reduced, takes, DispatchKey.Autograd))]),
