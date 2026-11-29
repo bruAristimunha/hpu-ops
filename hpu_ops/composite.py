@@ -307,6 +307,19 @@ def _sdpa_softmax(scores):
     return aten._safe_softmax.default(scores, -1)
 
 
+
+def _sdpa_scores(q, k, query_scale, root_scale):
+    if _SDPA_SOFTMAX_BRIDGE and q.dtype == torch.float32 and q.ndim == k.ndim == 4:
+        from . import tpc
+
+        if tpc._gaudi2() and (torch.compiler.is_compiling() or tracing(q, k)):
+            from ._attention_scores import attention_scores
+
+            # AOT's ordinary matmul backward can return a nonzero dK on a zero cotangent.
+            return attention_scores(q * query_scale, k * root_scale)
+    return (q * query_scale) @ (k.transpose(-2, -1) * root_scale)
+
+
 def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
               enable_gqa=False):
     """``scaled_dot_product_attention`` as matmul/softmax/matmul (torch's math decomposition),
@@ -322,7 +335,7 @@ def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         # As in ATen's math SDPA, scale both operands before their products can overflow or underflow.
         root_scale = query.size(-1) ** -0.25 if scale is None else math.sqrt(abs(scale))
         query_scale = -root_scale if scale is not None and scale < 0 else root_scale
-        scores = (q * query_scale) @ (k.transpose(-2, -1) * root_scale)
+        scores = _sdpa_scores(q, k, query_scale, root_scale)
         if is_causal:
             attn_mask = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
                                    device=query.device).tril()
