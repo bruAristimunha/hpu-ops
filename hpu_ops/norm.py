@@ -10,6 +10,7 @@ which take no symbolic scalar argument (the views keep the symbolic shape); auto
 eager calls keep Gaudi's kernel. ``count("group_norm")`` counts the tracer's calls of the kernel (dynamo's fake
 propagation included), not launches on the card.
 """
+import functools
 import math
 
 import torch
@@ -70,6 +71,45 @@ def install_group_norm(device_type):
     """While tracing, ``group_norm`` on ``device_type`` with a symbolic size as a composite. Returns an undo."""
     return replace_py_kernels(aten.group_norm.default, (DispatchKey.CompositeImplicitAutograd,),
                               lambda original: _group_norm_kernel(device_type, original))
+
+
+def _batch_norm_kernel(device_type, original):
+    def kernel(input, weight, bias, running_mean, running_var, training, momentum, eps, cudnn_enabled):
+        args = (training, momentum, eps, cudnn_enabled)
+        if (input.device.type != device_type or not training or running_var is None or running_var.requires_grad
+                or input.ndim < 2 or not input.shape[1] or input.numel() <= input.shape[1] or momentum == 0):
+            return original(input, weight, bias, running_mean, running_var, *args)
+        # The fused kernel contributes momentum times the population variance to a zero buffer.
+        contribution = torch.zeros_like(running_var)
+        y = original(input, weight, bias, running_mean, contribution, *args)
+        n = input.numel() // input.shape[1]
+        with torch.no_grad():
+            # Native BatchNorm refreshes running statistics without changing their autograd version.
+            running_var.data.copy_(running_var * (1 - momentum) + contribution * (n / (n - 1)))
+        return y
+
+    return kernel
+
+
+def install_batch_norm(device_type):
+    """Use the sample variance for tracked training statistics on the affected Gaudi2 bridge."""
+    if device_type != "hpu" or torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4":
+        return lambda: None
+    from . import tpc
+
+    if not tpc._gaudi2():
+        return lambda: None
+    op = aten.batch_norm.default
+    key = DispatchKey.CompositeImplicitAutograd
+    original = functools.partial(op._op_dk, key)
+    # A graph break for cumulative momentum resumes eager dispatch under Dynamo.
+    # AOT still traces the composite kernel below when the operation is in the graph.
+    kernel = torch.compiler.disable(_batch_norm_kernel(device_type, original))
+    return chain([
+        replace_py_kernels(op, (key,), lambda previous: _batch_norm_kernel(device_type, previous)),
+        register_kernels(device_type, [(op, "Autograd{}", kernel)]),
+        override_kernels(device_type, [(op, kernel)]),
+    ])
 
 
 def instance_norm(input, weight, bias, running_mean, running_var, use_input_stats, eps):
