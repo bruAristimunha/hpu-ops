@@ -775,6 +775,78 @@ def test_sdpa_math_gqa_and_declines():
     assert torch.isfinite(dropped).all()
 
 
+@pytest.mark.parametrize("boolean", [False, True])
+def test_sdpa_math_fully_masked_rows_have_zero_values_and_gradients(boolean):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    torch.manual_seed(9)
+    tensors = [torch.randn(2, 3, 4, requires_grad=True) for _ in range(3)]
+    keep = torch.tensor([[False, False, False], [True, False, True], [True, True, True]])
+    mask = keep if boolean else torch.zeros_like(keep, dtype=torch.float).masked_fill(~keep, -torch.inf)
+    with sdpa_kernel(SDPBackend.MATH):
+        want = F.scaled_dot_product_attention(*tensors, attn_mask=mask)
+        grads = torch.autograd.grad(want.sum(), tensors)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        out = F.scaled_dot_product_attention(*tensors, attn_mask=mask)
+        got_grads = torch.autograd.grad(out.sum(), tensors)
+        assert calls["sdpa"] == 1
+    torch.testing.assert_close(out, want)
+    torch.testing.assert_close(got_grads, grads)
+    assert not out[:, 0].any() and not got_grads[0][:, 0].any()
+
+
+def test_sdpa_math_boolean_mask_preserves_nan_scores():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.ones(1, 1, 2, 3)
+    k = q.clone()
+    k[..., 0, 0] = torch.nan
+    mask = torch.tensor([[False, True], [False, False]])
+    with sdpa_kernel(SDPBackend.MATH):
+        want = F.scaled_dot_product_attention(q, k, q, attn_mask=mask)
+    with cpu_as_hpu(composite.install_sdpa):
+        out = F.scaled_dot_product_attention(q, k, q, attn_mask=mask)
+    torch.testing.assert_close(out, want, equal_nan=True)
+
+
+@pytest.mark.parametrize("context", [torch.no_grad, torch.inference_mode])
+def test_sdpa_math_respects_dropout_outside_grad_mode(context):
+    x = torch.ones(2, 3, 4)
+    with context(), cpu_as_hpu(composite.install_sdpa):
+        out = F.scaled_dot_product_attention(x, x, x, dropout_p=1.0)
+    torch.testing.assert_close(out, torch.zeros_like(x))
+
+
+@pytest.mark.parametrize("heads,gqa", [((None, None, None), False), ((None, 2, 2), False),
+                                      ((1, 3, 3), False), ((4, 2, 1), True), ((4, 2, 4), True)])
+def test_sdpa_math_head_shapes(heads, gqa):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    torch.manual_seed(5)
+    tensors = [torch.randn(*(() if h is None else (1, h)), n, d, requires_grad=True)
+               for h, n, d in zip(heads, (3, 5, 5), (4, 4, 6))]
+    with sdpa_kernel(SDPBackend.MATH):
+        want = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+        grads = torch.autograd.grad(want.sum(), tensors)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        out = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+        got_grads = torch.autograd.grad(out.sum(), tensors)
+        assert calls["sdpa"] == 1
+    torch.testing.assert_close(out, want)
+    torch.testing.assert_close(got_grads, grads)
+
+
+def test_sdpa_math_invalid_dtypes_keep_native_errors():
+    x = torch.randn(2, 3, 4)
+    mask = torch.ones(3, 3, dtype=torch.float64)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        with pytest.raises(RuntimeError, match="same dtype"):
+            F.scaled_dot_product_attention(x, x.bfloat16(), x)
+        with pytest.raises(RuntimeError, match="mask dtype"):
+            F.scaled_dot_product_attention(x, x, x, attn_mask=mask)
+        assert not calls["sdpa"]
+
+
 def test_addmm_reduced_matches_aten_and_declines():
     torch.manual_seed(0)
     inp = torch.randn(16, 16, dtype=torch.bfloat16)
@@ -883,6 +955,63 @@ def test_unique_dim_and_flat_match_aten():
         torch.testing.assert_close(a, b, atol=0, rtol=0)
     torch.testing.assert_close(inferred, torch.unique(x, dim=1), atol=0, rtol=0)
     assert not composite._unique_takes(x, 0, False)  # sorted=False keeps ATen
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_paired_unique_preserves_rows_and_their_inverse_ids(monkeypatch, dtype):
+    from hpu_ops import extrema, tpc
+
+    monkeypatch.setattr(composite, "_PAIRED_UNIQUE_BRIDGE", True)
+    monkeypatch.setattr(extrema, "_LIMITED_STABLE_SORT", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
+    g = torch.Generator().manual_seed(23)
+    rows = torch.randint(-4, 5, (257, 17), generator=g).to(dtype)
+    rows[32:] = rows[:225].clone()
+    # torch.unique(dim=) on CPU orders mixed NaN rows differently from the existing on-card sort.
+    # Preserve the latter's exact row, sign bits and individual inverse ID for every NaN occurrence.
+    special = rows.clone()
+    special[:2] = 0.
+    special[1] = -0.
+    special[2:5] = float("nan")
+    special[5::7, 2] = float("inf")
+    special[6::9, 1] = -float("inf")
+    native = torch.unique(rows, dim=0, return_counts=True, return_inverse=True)
+    with cpu_as_hpu(extrema._install_select), cpu_as_hpu(composite.install_unique):
+        assert composite._paired_unique_takes(rows)
+        for got, want in zip(torch.unique(rows, dim=0, return_counts=True, return_inverse=True), native):
+            assert torch.equal(got, want)
+        for inv, counts in ((True, True), (True, False), (False, True), (False, False)):
+            def call():
+                return torch.unique(special.mT, dim=1, return_inverse=inv, return_counts=counts)
+
+            with monkeypatch.context() as sequential:
+                sequential.setattr(composite, "_PAIRED_UNIQUE_BRIDGE", False)
+                expected = call()
+            actual = call()
+            for got, want in zip(actual if isinstance(actual, tuple) else (actual,),
+                                 expected if isinstance(expected, tuple) else (expected,)):
+                assert got.shape == want.shape and got.dtype == want.dtype
+                assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
+def test_paired_unique_limits_exact_ranks_and_temporary_storage(monkeypatch):
+    from hpu_ops import extrema, tpc
+
+    monkeypatch.setattr(composite, "_PAIRED_UNIQUE_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
+    monkeypatch.setitem(extrema._SELECT, "meta", True)
+    for shape, dtype, accepted in [((4096, 256), torch.float32, True), ((4097, 8), torch.float32, False),
+                                   ((4096, 257), torch.float32, False), ((256, 7), torch.float32, False),
+                                   ((255, 8), torch.float32, False), ((256, 8), torch.int64, False),
+                                   ((256, 8), torch.float64, False)]:
+        assert composite._paired_unique_takes(torch.empty(shape, dtype=dtype, device="meta")) == accepted
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: True)
+    assert not composite._paired_unique_takes(torch.empty((256, 8), device="meta"))
+    # The final row gives dense rank 4095 in both members of every pair, producing exactly 2**24 - 1.
+    rows = torch.arange(4096, dtype=torch.float32)[:, None].expand(-1, 8)
+    assert torch.equal(composite._paired_row_order(rows), torch.arange(4096))
 
 
 def test_unique_default_without_inverse_on_nonempty_tensor():

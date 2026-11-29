@@ -260,38 +260,46 @@ def install_roll(device_type):
 def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
               enable_gqa=False):
     """``scaled_dot_product_attention`` as matmul/softmax/matmul (torch's math decomposition),
-    with float32 attention math for 16-bit inputs. Fully masked rows give NaN, as on the CPU."""
-    if enable_gqa or key.shape[-3] != query.shape[-3]:
-        group = query.shape[-3] // key.shape[-3]
-        key = key.repeat_interleave(group, dim=-3)
-        value = value.repeat_interleave(group, dim=-3)
+    with float32 attention math for 16-bit inputs and ATen's safe softmax for fully masked rows."""
+    if enable_gqa:
+        key = key.repeat_interleave(query.size(-3) // key.size(-3), dim=-3)
+        value = value.repeat_interleave(query.size(-3) // value.size(-3), dim=-3)
     dtype = _opmath(query.dtype)
     with torch.autocast(query.device.type, enabled=False):
         q, k, v = query.to(dtype), key.to(dtype), value.to(dtype)
         scores = q @ k.transpose(-2, -1) * (scale if scale is not None else query.shape[-1] ** -0.5)
         if is_causal:
-            causal = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
-                                device=query.device).triu(1)
-            scores = scores.masked_fill(causal, float("-inf"))
+            attn_mask = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
+                                   device=query.device).tril()
         if attn_mask is not None:
             if attn_mask.dtype == torch.bool:
-                scores = scores.masked_fill(~attn_mask, float("-inf"))
-            else:
-                scores = scores + attn_mask.to(dtype)
-        weights = scores.softmax(-1)
+                attn_mask = torch.zeros_like(attn_mask, dtype=dtype).masked_fill(~attn_mask, float("-inf"))
+            scores = scores + attn_mask.to(dtype)
+        weights = aten._safe_softmax.default(scores, -1)
         if dropout_p:
             # Habana's lazy SDPA segfaults with dropout (TransformerEncoderLayer in train
             # mode); the math path drops on the softmax weights, as ATen does
-            weights = F.dropout(weights, dropout_p, training=torch.is_grad_enabled())
+            weights = F.dropout(weights, dropout_p, training=True)
         return (weights @ v).to(query.dtype)
 
 
 def _sdpa_takes(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
                 enable_gqa=False):
-    # head-mismatch errors keep the native kernel (and its semantics)
-    heads_ok = query.shape[-3] % key.shape[-3] == 0 and (enable_gqa or query.shape[-3] == key.shape[-3])
-    return (query.is_floating_point() and query.dim() >= 2 and heads_ok
-            and (attn_mask is None or attn_mask.dtype == torch.bool or attn_mask.is_floating_point()))
+    tensors = (query, key, value)
+    if (not query.is_floating_point() or any(t.dim() < 2 or t.dtype != query.dtype
+                                              or t.device != query.device for t in tensors)
+            or query.size(-1) == 0):
+        return False
+    if attn_mask is not None and (attn_mask.device != query.device
+                                  or attn_mask.dtype not in (torch.bool, torch.float32, query.dtype) or is_causal):
+        return False
+    if enable_gqa:
+        if any(t.dim() < 3 for t in tensors):
+            return False
+        return all(t.size(-3) > 0 and query.size(-3) % t.size(-3) == 0 for t in (key, value))
+    # Ordinary attention broadcasts head dimensions, including a missing head axis on rank-2 tensors.
+    heads = [t.size(-3) for t in tensors if t.dim() > 2 and t.size(-3) != 1]
+    return all(h == heads[0] for h in heads[1:])
 
 
 def install_sdpa(device_type):
@@ -301,25 +309,74 @@ def install_sdpa(device_type):
     layouts). Registrations only fill keys Habana left empty, so a working fused kernel -
     and every call this declines (head errors) - keeps the native path. Returns an undo."""
     op = aten.scaled_dot_product_attention.default
-    return register_kernels(device_type, [
-        (op, "Autograd{}", _kernel(op, "sdpa", sdpa_math, _sdpa_takes, DispatchKey.Autograd)),
-        (op, "{}", _kernel(op, "sdpa", sdpa_math, _sdpa_takes,
-                           DispatchKey.CompositeExplicitAutograd)),
-    ])
+    # ATen registers SDPA's native implementation at CompositeImplicitAutograd.
+    kernel = _kernel(op, "sdpa", sdpa_math, _sdpa_takes, DispatchKey.CompositeImplicitAutograd)
+    return register_kernels(device_type, [(op, "Autograd{}", kernel), (op, "{}", kernel)])
+
+
+_PAIRED_UNIQUE_BRIDGE = torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4"
+_PAIRED_UNIQUE_MAX_CELLS = 1 << 20  # bound the batched rank and int64 permutation buffers
+
+
+def _paired_unique_takes(rows):
+    """The measured eager Gaudi2 range. Beyond 4096 rows, the packed pair key can exceed exact float32 integers."""
+    n, width = rows.shape
+    if not (_PAIRED_UNIQUE_BRIDGE and 256 <= n <= 4096 and width >= 8 and rows.numel() <= _PAIRED_UNIQUE_MAX_CELLS
+            and rows.dtype in (torch.float32, torch.bfloat16, torch.float16)):
+        return False
+    from . import extrema, tpc
+    return extrema._SELECT.get(rows.device.type, False) and tpc._gaudi2() and not tpc.lazy_mode()
+
+
+def _column_ranks(values, order, has_nan=False):
+    """Rank each column's sorted values, then scatter the dense ranks back to input row order."""
+    previous = values[..., :-1]
+    different = values[..., 1:] != previous
+    if has_nan:
+        # Consecutive NaNs have the same sorting key. Their original rows still compare unequal in _unique_rows.
+        different = different & ~previous.isnan()
+    first = torch.zeros_like(values[..., :1], dtype=torch.bool)
+    ranks = torch.cat((first, different), dim=-1).cumsum(dim=-1, dtype=torch.float32)
+    return torch.empty_like(ranks).scatter_(-1, order, ranks)
+
+
+@torch.no_grad()
+def _paired_row_order(rows):
+    """Lexicographic permutation from adjacent column pairs, keeping the per-column sort's order among tied rows."""
+    from .extrema import internal_sort
+
+    n = rows.shape[0]
+    # The per-column algorithm first sorts the last column unstably. Its tie order chooses the signed-zero
+    # representative of equal rows and the individual inverse IDs of otherwise identical rows with NaNs.
+    base = rows[:, -1].contiguous().argsort()
+    values, order = rows.mT.contiguous().sort(dim=-1)
+    ranks = _column_ranks(values, order, has_nan=True)
+    while True:
+        pairs = ranks.shape[0] // 2
+        # Dense ranks are in [0, n-1]. The largest pair code is n*n-1 <= 2**24-1, exact in float32.
+        keys = ranks[:2 * pairs:2] * n + ranks[1::2]
+        if ranks.shape[0] == 2:
+            return base[keys[0, base].argsort(stable=True)]
+        values, order = internal_sort(keys, keys=True)  # finite nonnegative codes, no NaN or infinity padding
+        next_ranks = _column_ranks(values, order)
+        ranks = torch.cat((next_ranks, ranks[-1:])) if ranks.shape[0] % 2 else next_ranks
 
 
 def _unique_rows(rows, return_inverse, return_counts):
-    """Unique rows of a (N, D) tensor, sorted lexicographically (stable sort per column, last
-    column first), with ATen's inverse (unique id per input row) and counts. NaN rows stay
+    """Unique rows of a (N, D) tensor, sorted lexicographically, with ATen's inverse (unique id
+    per input row) and counts. NaN rows stay
     distinct, as in ATen. Row selection is a bool-mask index: Habana executes it on the card,
     where its own ``unique`` copies to the CPU."""
     n = rows.shape[0]
     empty_i = torch.empty(0, dtype=torch.int64, device=rows.device)
     if n == 0:
         return rows, empty_i, empty_i
-    order = torch.arange(n, device=rows.device)
-    for col in range(rows.shape[1] - 1, -1, -1):
-        order = order[torch.argsort(rows[order, col], stable=(col < rows.shape[1] - 1))]
+    if _paired_unique_takes(rows):
+        order = _paired_row_order(rows)
+    else:
+        order = torch.arange(n, device=rows.device)
+        for col in range(rows.shape[1] - 1, -1, -1):
+            order = order[torch.argsort(rows[order, col], stable=(col < rows.shape[1] - 1))]
     sorted_rows = rows[order]
     first = torch.ones(n, dtype=torch.bool, device=rows.device)
     if n > 1:
