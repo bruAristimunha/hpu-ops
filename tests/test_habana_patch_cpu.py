@@ -232,3 +232,47 @@ def test_unfold_decomp_no_grad_and_inference_mode(ctx):
         undo()
     torch.testing.assert_close(got, want, rtol=0, atol=0)
     assert "aten.clone.default" in _op_names(nodes)
+
+
+def test_compiled_float64_tangents_use_the_runtime_storage_offset():
+    from types import SimpleNamespace
+
+    observed = []
+
+    def compile_inner(gm, examples, is_training, is_backward):
+        names = [n.name for n in gm.graph.nodes if n.op == "placeholder"]
+
+        def run(*args):
+            if is_backward:
+                observed.append({(name.startswith("tangents_"), t.dtype): t.storage_offset()
+                                 for name, t in zip(names, args) if isinstance(t, torch.Tensor)})
+            return gm(*args)
+
+        return make_boxed_func(run)
+
+    compilers = SimpleNamespace(hpu_compiler_inner=compile_inner)
+    undo = habana_patch.patch_float64_tangents(compilers, device_type="cpu")
+    installed = compilers.hpu_compiler_inner
+    second_undo = habana_patch.patch_float64_tangents(compilers, device_type="cpu")
+    second_undo()
+    assert compilers.hpu_compiler_inner is installed
+    try:
+        backend = aot_autograd(fw_compiler=lambda gm, inputs: installed(gm, inputs, True, False),
+                               bw_compiler=lambda gm, inputs: installed(gm, inputs, True, True))
+        torch._dynamo.reset()
+        squared = torch.compile(lambda x, y: (x.square(), y.square()), backend=backend)
+        d = torch.arange(30, dtype=torch.float64).reshape(10, 3)
+        s = d.float()
+        x, y = (base[2:4].detach().requires_grad_() for base in (d, s))
+        w, v = squared(x, y)
+        for offset in (0, 1, 4):
+            gd, gs = d[offset:offset + 2], s[offset:offset + 2]
+            grads = torch.autograd.grad((w, v), (x, y), (gd, gs), retain_graph=True)
+            torch.testing.assert_close(grads, (2 * x * gd, 2 * y * gs))
+            assert observed[-1][True, torch.float64] == 0
+            assert observed[-1][True, torch.float32] == gs.storage_offset()
+            assert observed[-1][False, torch.float64] == x.storage_offset()
+    finally:
+        undo()
+        undo()
+    assert compilers.hpu_compiler_inner is compile_inner

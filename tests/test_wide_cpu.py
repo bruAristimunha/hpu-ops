@@ -245,3 +245,16 @@ def test_offset_view_backward_places_each_element_in_the_parent(view_fn):
     with cpu_as_hpu(wide.install_copy_checks), warnings.catch_warnings():
         warnings.simplefilter("ignore")
         torch.testing.assert_close(gradients(), ref, rtol=0, atol=0)
+
+
+def test_readable_offset_view_preserves_double_values_and_gradients():
+    base = (torch.arange(400, dtype=torch.float64) + 2**-40).requires_grad_()
+    for view in (base[300:306].reshape(2, 3), base[70], base[38:39]):
+        actual = wide.readable_offset_view(view)
+        assert actual.storage_offset() == 0 and actual.dtype == view.dtype
+        assert actual.untyped_storage().nbytes() <= 2 * view.numel() * view.element_size()
+        torch.testing.assert_close(actual, view, rtol=0, atol=0)
+        torch.testing.assert_close(torch.autograd.grad(actual.square().sum(), base)[0],
+                                   torch.autograd.grad(view.square().sum(), base)[0], rtol=0, atol=0)
+    for source in (base, base[:7], base[1::2], base[1:1], None):
+        assert wide.readable_offset_view(source) is source

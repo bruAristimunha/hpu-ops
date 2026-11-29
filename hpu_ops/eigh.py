@@ -18,9 +18,9 @@ import os
 import torch
 import torch.nn.functional as F
 
-from . import ds_eigh, tpc
+from . import ds_eigh, tpc, wide
 from .extrema import internal_sort
-from .linalg import _function, _transformed, _warn_float64_cpu, register_paired
+from .linalg import _function, _tracing, _transformed, _warn_float64_cpu, register_paired
 
 aten = torch.ops.aten
 JACOBI_SWEEPS = 10
@@ -230,6 +230,9 @@ try:
         w, V = ctx.saved_tensors
         if gw is None and gV is None:
             return None, None, None
+        if V.device.type == "hpu" and V.dtype == torch.float64 and not tpc.lazy_mode() and not _tracing(V):
+            # These may be user-supplied views. Under AOT the real offsets arrive at backward execution.
+            gw, gV = wide.readable_offset_view(gw), wide.readable_offset_view(gV)
         if V.device.type == "hpu" and V.shape[-1] > tpc.EIGH_MAXN:
             tpc._flush()
         if gV is None:

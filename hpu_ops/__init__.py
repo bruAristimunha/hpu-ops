@@ -253,6 +253,7 @@ def _enable():
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
             undo = chain([undo, habana_patch.patch_seanet_backward()])
+            undo = chain([undo, habana_patch.patch_float64_tangents()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
         except Exception:

@@ -29,7 +29,7 @@ from collections import defaultdict
 import torch
 import torch.utils._pytree as pytree
 
-from . import tpc
+from . import tpc, wide
 from ._dispatch import _once, count
 
 _PATCHED = False
@@ -270,5 +270,49 @@ def patch_seanet_backward():
     def undo():
         if passes.pass_fuse_partitions is fuse:
             passes.pass_fuse_partitions = original
+
+    return _once(undo)
+
+
+def patch_float64_tangents(compilers=None, device_type="hpu"):
+    """Materialize offset float64 tangents before bridge 1.21.4 runs the backward graph on Gaudi2."""
+    if compilers is None:
+        if torch.__version__.partition("+hpu_")[2].partition("-")[0] != "1.21.4" or tpc.lazy_mode():
+            return _once(lambda: None)
+        from habana_frameworks.torch.dynamo.compile_backend import compilers
+
+    original = compilers.hpu_compiler_inner
+    if getattr(original, "_hpu_ops_tangent_patch", False):
+        return _once(lambda: None)
+
+    @functools.wraps(original)
+    def compile_inner(graph_module, example_inputs, is_training, is_backward):
+        indices = []
+        if is_backward and (device_type != "hpu" or tpc._gaudi2()):
+            # AOT traces tangents with fresh storage. The same backward graph can receive a view
+            # at a different offset on each call. Saved tensors and RNG state keep their storage.
+            placeholders = (n for n in graph_module.graph.nodes if n.op == "placeholder")
+            indices = [i for i, (node, value) in enumerate(zip(placeholders, example_inputs))
+                       if node.name.startswith("tangents_") and isinstance(value, torch.Tensor)
+                       and value.device.type == device_type and value.dtype == torch.float64
+                       and any(user.op != "output" for user in node.users)]
+        compiled = original(graph_module, example_inputs, is_training, is_backward)
+        if not indices:
+            return compiled
+
+        @functools.wraps(compiled)
+        def run(args):
+            for i in indices:
+                args[i] = wide.readable_offset_view(args[i])
+            return compiled(args)
+
+        return run
+
+    compile_inner._hpu_ops_tangent_patch = True
+    compilers.hpu_compiler_inner = compile_inner
+
+    def undo():
+        if compilers.hpu_compiler_inner is compile_inner:
+            compilers.hpu_compiler_inner = original
 
     return _once(undo)

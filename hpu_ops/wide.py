@@ -106,6 +106,13 @@ def copy_checks(self, src, device_type):
         _warn_once("float64", FLOAT64_WARNING)
 
 
+def readable_offset_view(t):
+    """Read a contiguous float64 view through a strided copy bounded by twice its size."""
+    if t is None or not t.is_contiguous() or t.storage_offset() == 0 or t.numel() == 0:
+        return t
+    return t.unsqueeze(0).expand(2, *t.shape).contiguous()[0]
+
+
 def _copy_offset_view(dst, src):
     """Write a contiguous float64 slice through its offset-free parent without touching neighboring values."""
     offset = dst.storage_offset()
@@ -117,9 +124,7 @@ def _copy_offset_view(dst, src):
         # write, even when the view starts far into its allocation. Each pass can double in size.
         width = min(dst.numel() - start, offset + start)
         rows = dst.as_strided((2, width), (offset + start, 1), 0)
-        part = values.narrow(0, start, width).unsqueeze(0)
-        if part.is_contiguous() and part.storage_offset():
-            part = part.expand(2, width).contiguous()[:1]
+        part = readable_offset_view(values.narrow(0, start, width)).unsqueeze(0)
         rows.index_copy_(0, second, part)
         start += width
     return dst
