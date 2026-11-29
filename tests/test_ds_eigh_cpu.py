@@ -158,20 +158,60 @@ def test_compiled_ds_eigenvector_gradient(monkeypatch):
     torch.testing.assert_close(got, ref, atol=5e-7, rtol=5e-7)
 
 
-def test_ds_requires_enabled_gaudi2_kernel(monkeypatch):
+@pytest.mark.parametrize("setting", ["1", "fused"])
+def test_ds_requires_enabled_gaudi2_kernel(monkeypatch, setting):
     x = torch.eye(2, dtype=torch.float64)
     takes = eigh._tpc_takes("hpu")
     monkeypatch.setattr(eigh, "_is_gaudi1", lambda: False)
     monkeypatch.setattr(tpc, "ready", lambda: True)
     monkeypatch.delenv("HPU_OPS_EIGH_DS", raising=False)
     assert not takes(x)
-    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", setting)
     assert takes(x)
     monkeypatch.setattr(eigh, "_is_gaudi1", lambda: True)
     assert not takes(x)
     monkeypatch.setattr(eigh, "_is_gaudi1", lambda: False)
     monkeypatch.setattr(tpc, "ready", lambda: False)
     assert not takes(x)
+
+
+def test_fused_ds_refines_only_bounded_trees_on_eager_hpu(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    mode = FakeTensorMode()
+
+    def matrices(batch):
+        return FakeTensor(mode, torch.empty(batch, 32, 32, device="meta"), torch.device("hpu:0"))
+
+    at_limit, above_limit = matrices(32), matrices(33)
+    calls = []
+
+    def record(*args):
+        calls.append("unfused")
+
+    def compile_refinement(fn, *, backend, dynamic):
+        assert fn is record and backend == "hpu_backend" and dynamic is False
+        calls.append("compile")
+        return lambda *args: calls.append("fused")
+
+    monkeypatch.setattr(ds_eigh, "_refine_vectors", record)
+    monkeypatch.setattr(torch, "compile", compile_refinement)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
+    ds_eigh._compiled_refinement.cache_clear()
+    try:
+        monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+        ds_eigh.ds_refine_vectors(at_limit, None, None)
+        monkeypatch.setenv("HPU_OPS_EIGH_DS", "fused")
+        ds_eigh.ds_refine_vectors(torch.empty(2, 2), None, None)
+        ds_eigh.ds_refine_vectors(matrices(0), None, None)
+        ds_eigh.ds_refine_vectors(above_limit, None, None)
+        ds_eigh.ds_refine_vectors(at_limit, None, None)
+        ds_eigh.ds_refine_vectors(at_limit, None, None)
+        monkeypatch.setattr(tpc, "lazy_mode", lambda: True)
+        ds_eigh.ds_refine_vectors(at_limit, None, None)
+        assert calls == ["unfused", "unfused", "unfused", "unfused", "compile", "fused", "fused", "unfused"]
+    finally:
+        ds_eigh._compiled_refinement.cache_clear()
 
 
 def test_traced_complex_eigh_preserves_native_kernel(monkeypatch):
