@@ -58,8 +58,8 @@ def test_recurrent_outputs_gradients_and_strides(kind, batch_first):
 def test_recurrent_uses_current_weights_and_survives_copy_and_save(kind):
     original, x, _ = fixture(kind)
     module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
-    first_forward = module.forward
-    assert recurrent.compile_modules(module, "cpu", "aot_eager").forward is first_forward
+    first_call = module._compiled_call_impl
+    assert recurrent.compile_modules(module, "cpu", "aot_eager")._compiled_call_impl is first_call
     for candidate in (module, copy.deepcopy(module)):
         buf = io.BytesIO()
         torch.save(candidate, buf)
@@ -108,18 +108,23 @@ def test_recurrent_only_changes_selected_stock_forwards():
     custom.forward = lambda x: x + 1
     shared = nn.GRU(1, 4, batch_first=True)
     modules = nn.ModuleList([small, projected, custom, shared, shared])
+    existing = nn.GRU(1, 4)
+    existing._compiled_call_impl = existing.forward
+    modules.append(existing)
+    original_call = existing._compiled_call_impl
     original = custom.forward
     assert recurrent.compile_modules(modules, "cpu", "aot_eager") is modules
-    assert "forward" not in vars(small) and "forward" not in vars(projected)
+    assert small._compiled_call_impl is None and projected._compiled_call_impl is None
     assert custom.forward is original and modules[3] is modules[4]
-    assert "forward" in vars(shared)
+    assert shared._compiled_call_impl is not None
+    assert existing._compiled_call_impl is original_call
 
 
 def test_public_recurrent_is_a_noop_without_a_gaudi_bridge(monkeypatch):
     monkeypatch.setattr(hpu_ops, "enable", lambda: None)
     monkeypatch.setattr(hpu_ops, "_STATE", {})
     module = nn.GRU(1, 4)
-    assert hpu_ops.compile_recurrent(module) is module and "forward" not in vars(module)
+    assert hpu_ops.compile_recurrent(module) is module and module._compiled_call_impl is None
 
 
 def test_shared_weights_keep_their_partial_derivatives():
@@ -142,3 +147,49 @@ def test_new_batch_shapes_after_the_compiler_cache_limit():
                 torch.testing.assert_close(module(x)[0], original(x)[0])
     finally:
         torch._dynamo.reset()
+
+
+class _Readout(nn.Module):
+    def __init__(self, rnn):
+        super().__init__()
+        self.rnn = rnn
+
+    def forward(self, x):
+        output, _ = self.rnn(x)
+        return output
+
+
+@pytest.mark.parametrize("kind", ["gru", "lstm"])
+def test_recurrent_can_be_scripted_and_exported(kind):
+    original, x, _ = fixture(kind)
+    model = _Readout(recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager"))
+    installed = model.rnn._compiled_call_impl
+    with torch.no_grad():
+        expected = original(x)[0]
+        for converted in (torch.jit.script(model), torch.export.export(model, (x,), strict=True).module()):
+            torch.testing.assert_close(converted(x), expected)
+    assert installed is not None and model.rnn._compiled_call_impl is installed
+
+
+@pytest.mark.parametrize("global_hook", [False, True])
+def test_hooks_see_the_original_recurrent_module_and_arguments(global_hook, monkeypatch):
+    original, x, _ = fixture("gru")
+    model = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
+    seen = []
+
+    def pre(module, args):
+        seen.append((module, len(args)))
+        return (args[0] + 0.3,)
+
+    def unexpected(*args):
+        raise AssertionError("a hooked recurrent call reached the compiled block")
+
+    monkeypatch.setattr(recurrent, "_compiled", unexpected)
+    expected = original(x + 0.3)[0]
+    register = nn.modules.module.register_module_forward_pre_hook if global_hook else model.register_forward_pre_hook
+    with register(pre):
+        torch.testing.assert_close(model(x)[0], expected)
+    assert seen == [(model, 1)]
+
+    model.forward = lambda value: (value * 2, None)
+    torch.testing.assert_close(model(x)[0], x * 2)

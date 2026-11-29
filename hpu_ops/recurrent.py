@@ -5,6 +5,7 @@ import functools
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.modules import module as module_hooks
 
 
 def _gru_block(steps, hidden, weight_ih, weight_hh, bias_ih, bias_hh):
@@ -143,10 +144,23 @@ def _forward(module, device_type, backend, input, hx=None):
     return (sequence.transpose(0, 1) if module.batch_first else sequence), state
 
 
+def _call(module, device_type, backend, *args, **kwargs):
+    # Module.__call__ invokes _compiled_call_impl before its hooks. Delegate hooked or
+    # replaced forwards to the stock call machinery so every hook sees the original module.
+    if ("forward" in vars(module) or "_call_impl" in vars(module) or module._backward_hooks or module._backward_pre_hooks
+            or module._forward_hooks or module._forward_pre_hooks or module_hooks._global_backward_hooks
+            or module_hooks._global_backward_pre_hooks or module_hooks._global_forward_hooks
+            or module_hooks._global_forward_pre_hooks or torch.jit.is_tracing()):
+        return module._call_impl(*args, **kwargs)
+    return _forward(module, device_type, backend, *args, **kwargs)
+
+
 def compile_modules(model, device_type="hpu", backend="hpu_backend"):
     # An outer model can still compile, while this frame calls individually compiled bounded blocks.
     for module in model.modules():
         if (type(module) in (nn.GRU, nn.LSTM) and "forward" not in vars(module)
-                and _supported(module)):
-            module.forward = functools.partial(_forward, module, device_type, backend)
+                and "_call_impl" not in vars(module) and module._compiled_call_impl is None and _supported(module)):
+            # Module.compile uses this slot. Keeping the native forward in place permits
+            # TorchScript and strict torch.export to capture the regular GRU or LSTM.
+            module._compiled_call_impl = functools.partial(_call, module, device_type, backend)
     return model

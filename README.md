@@ -35,7 +35,7 @@ Compile with `dynamic=False`, keep one batch size (`drop_last=True`), or export 
 
 For dense float32 GRUs and LSTMs in eager mode, call `hpu_ops.compile_recurrent(model)` before training or compiling the outer model. A one-layer GRU with one input feature processes eight timesteps per block and accepts sequences of at least eight steps. A two-layer LSTM combines both layers for a single timestep, including the state-feedback rollout in VEMG2Pose. Both forms use biases, one direction and zero dropout.
 
-The helper runs ordinary PyTorch calls under autocast, inference mode and forward-mode differentiation. When a backward pass requests higher-order derivatives it differentiates the original gate arithmetic. Selected modules keep their parameter objects and names.
+The helper uses the native module call when hooks are active, and runs ordinary PyTorch operations under autocast, inference mode and forward-mode differentiation. Scripted or exported models retain the stock recurrent layer. When a backward pass requests higher-order derivatives it differentiates the original gate arithmetic. Selected modules keep their parameter objects and names.
 
 ### NaN propagation (on by default)
 
