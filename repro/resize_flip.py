@@ -1,4 +1,4 @@
-"""Compare both time and channel reversal after 1-D interpolation in a static Gaudi2 recipe."""
+"""Compare all nonempty reversal-axis combinations after 1-D interpolation in a static Gaudi2 recipe."""
 import json
 
 import torch
@@ -20,9 +20,10 @@ def main():
     generator = torch.Generator().manual_seed(4591)
     metric = metric_global("cpu_fallback")
     bad = []
-    run = torch.compile(forward, backend="hpu_backend", dynamic=False)
     for dtype in (torch.float32, torch.bfloat16):
-        for dims in ((-1,), (1,), (1, 2)):
+        torch._dynamo.reset()
+        run = torch.compile(forward, backend="hpu_backend", dynamic=False)
+        for dims in ((0,), (1,), (-1,), (0, 1), (0, 2), (1, 2), (0, 1, 2)):
             x = (torch.randint(-31, 32, (8, 5, 15), generator=generator).to(dtype) / 8).requires_grad_()
             y = forward(x, dims)
             tangent = torch.randint(-22, 23, y.shape, generator=generator).to(dtype) / 8

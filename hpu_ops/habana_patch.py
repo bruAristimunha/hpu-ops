@@ -452,15 +452,14 @@ def _interpolated_flip_axes(node, tensor, device_type):
             or not isinstance(dims, (tuple, list)) or not all(isinstance(d, int) and -3 <= d < 3 for d in dims)):
         return ()
     axes = tuple(d % 3 for d in dims)
-    # Linear resize can exchange the channel and time axes. Keep batch-only reversals native.
-    if not any(axes) or len(set(axes)) != len(axes):
+    if len(set(axes)) != len(axes):
         return ()
     sizes = tuple(value.shape[d] for d in axes)
     return axes if static(*sizes) and all(0 < n < 2**31 for n in sizes) else ()
 
 
 def rewrite_interpolated_flips(module, propagate, device_type="hpu"):
-    """Keep logical channel and time reversals in a static native linear-resize recipe."""
+    """Keep all logical reversal axes in a static native linear-resize recipe."""
     aten = torch.ops.aten
     graph = module.graph
     if not any(n.target in (aten.upsample_linear1d.default, aten.upsample_linear1d_backward.default) for n in graph.nodes):
