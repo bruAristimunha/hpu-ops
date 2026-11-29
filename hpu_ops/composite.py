@@ -264,7 +264,7 @@ def _sdpa_softmax(scores):
     if _SDPA_SOFTMAX_BRIDGE:
         from . import tpc
 
-        if tpc._gaudi2() and (tpc.lazy_mode() or tracing(scores)):
+        if tpc._gaudi2() and (torch.compiler.is_compiling() or tpc.lazy_mode() or tracing(scores)):
             # This bridge can return NaNs for an all-minus-infinity row while compiling or in lazy mode.
             # A finite softmax input keeps backward finite. Only all-masked rows become zero.
             masked_rows = scores.isneginf().all(-1, keepdim=True)

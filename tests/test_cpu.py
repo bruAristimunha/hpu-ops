@@ -926,7 +926,7 @@ def test_sdpa_gaudi2_all_masked_rows_keep_finite_gradients(monkeypatch, mode):
     monkeypatch.setattr(tpc, "lazy_mode", lambda: mode == "lazy")
     torch._dynamo.reset()
     try:
-        fn = (torch.compile(composite.sdpa_math, backend="aot_eager") if mode == "compiled"
+        fn = (torch.compile(composite.sdpa_math, backend="aot_eager", fullgraph=True) if mode == "compiled"
               else composite.sdpa_math)
         got = evaluate(fn)
         torch.testing.assert_close(got, want)
