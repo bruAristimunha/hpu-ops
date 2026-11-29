@@ -950,6 +950,9 @@ def test_compiled_stable_sort_orders_equal_keys_on_device(card):
     got = grads(compiled(f, nodes, dynamic=False), x)
     same(got, _reference(grads, f, x))
     assert "aten.cumsum.default" in ops(nodes)
+    # Gaudi's lazy bridge cannot gather from int64 data. The bounded permutation fits in float32.
+    gather_data = [node.args[0].meta["val"].dtype for node in nodes if node.target == aten.gather.default]
+    assert gather_data and torch.int64 not in gather_data
 
 
 def test_nan_propagation_opt_out(monkeypatch):

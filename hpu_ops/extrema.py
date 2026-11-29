@@ -718,9 +718,11 @@ def _sorted(x, d, descending, stable=False):
             changes = torch.cat((torch.zeros_like(values[..., :1], dtype=torch.bool),
                                  values[..., 1:] != values[..., :-1]), -1)
             # Every key is distinct and at most n*n - 1, exactly representable in float32 through n=4096.
-            tie_key = changes.cumsum(-1, dtype=torch.float32) * n + i.float()
+            position = i.float()
+            tie_key = changes.cumsum(-1, dtype=torch.float32) * n + position
             _, order = sort(tie_key, stable=False, dim=-1)
-            i = i.gather(-1, order)
+            # The lazy bridge cannot gather int64 data. Positions 0..4095 are exact as float32.
+            i = position.gather(-1, order).long()
         elif stable and _LIMITED_STABLE_SORT and key.ndim == 1 and n <= 37:
             _, i = sort(key.unsqueeze(0), stable=True, dim=-1, descending=descending)
             i = i.squeeze(0)
