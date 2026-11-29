@@ -33,6 +33,12 @@ Compile with `dynamic=False`, keep one batch size (`drop_last=True`), or export 
 
 `PT_HPU_FORCE_STATIC_COMPILE=1` avoids both failures. Dynamo keeps one symbolic graph, and Habana compiles one static recipe per batch size. The first call at batch 32 took 1.1 s in DIVER1 with it, against 1.2 s with the default (wrong) and 7.8 s with `dynamic=False` (CPU reference included). `dynamic=False` avoids them too.
 
+### Recurrent blocks
+
+For dense float32 GRUs and LSTMs in eager mode, call `hpu_ops.compile_recurrent(model)` before training or compiling the outer model. A one-layer GRU with one input feature processes eight timesteps per block and accepts sequences of at least eight steps. A two-layer LSTM combines both layers for a single timestep, including the state-feedback rollout in VEMG2Pose. Both forms use biases, one direction and zero dropout.
+
+The helper uses the native module call when hooks are active, and runs ordinary PyTorch operations under autocast, inference mode and forward-mode differentiation. Scripted or exported models retain the stock recurrent layer. When a backward pass requests higher-order derivatives it differentiates the original gate arithmetic. Selected modules keep their parameter objects and names.
+
 ### NaN propagation (on by default)
 
 `enable()` makes Gaudi's max/min ops propagate NaN as torch does (see `extrema` in the table below). Measured cost,
