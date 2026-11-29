@@ -14,7 +14,7 @@ Export the attention setting for your Habana bridge before Python starts. It is 
 | 1.22 | `export PT_HPU_USE_ATEN_SDPA=0` |
 | 1.23+ (torch ≥ 2.8) | `with torch.nn.attention.sdpa_kernel([SDPBackend.OVERRIDEABLE]):` |
 
-On Gaudi2 with bridge 1.21.4, set `PT_HPU_FORCE_TANH_FOR_GELU=0` before the first HPU GELU when the model uses `nn.GELU()`. The bridge defaults to tanh for both values of PyTorch's `approximate` argument and caches the setting on first use. With the flag set to zero, the native kernel honors both `approximate="none"` and `approximate="tanh"`. On float32 inputs from −6 to 6, the maximum discrepancy from CPU exact GELU fell from 4.74e-4 to 9.54e-7 in the forward and from 9.46e-4 to 3.58e-7 in the weighted input gradient across eager, compiled and lazy execution. Full NeuroRVQ's maximum output discrepancy fell from 1.32e-3 to 9.54e-6 over batch sizes 16, 128, 32 and 16. [Reproducer](repro/gelu_exact.py)
+On Gaudi2 with PyTorch 2.6.0 and bridge 1.21.4, call `hpu_ops.enable()` before the first HPU GELU or the first read of the bridge’s GELU setting. The bridge then honors PyTorch’s `approximate="none"` and `approximate="tanh"` arguments. Set `PT_HPU_FORCE_TANH_FOR_GELU` before starting Python to choose the native policy explicitly. If the bridge has already cached forced tanh, `enable()` reports it and a fresh process can select per-call behavior. On float32 inputs from −6 to 6, the maximum discrepancy from CPU exact GELU fell from 4.74e-4 to 9.54e-7 in the forward and from 9.46e-4 to 3.58e-7 in the weighted input gradient across eager, compiled and lazy execution. Full NeuroRVQ's maximum output discrepancy fell from 1.32e-3 to 9.54e-6 over batch sizes 16, 128, 32 and 16. [Reproducer](repro/gelu_exact.py)
 
 Then, before building or compiling the model:
 
@@ -35,7 +35,7 @@ Compile with `dynamic=False`, keep one batch size (`drop_last=True`), or export 
 
 ### Recurrent blocks
 
-For dense float32 GRUs and LSTMs in eager mode, call `hpu_ops.compile_recurrent(model)` before training or compiling the outer model. A one-layer GRU with one input feature processes eight timesteps per block and accepts sequences of at least eight steps. A two-layer LSTM combines both layers for a single timestep, including the state-feedback rollout in VEMG2Pose. Both forms use biases, one direction and zero dropout.
+For dense float32 GRUs and LSTMs in eager mode, call `hpu_ops.compile_recurrent(model)` before training or compiling the outer model. A one-layer GRU with one input feature accepts sequences of at least eight steps. It uses up to eight timesteps per block when recording gradients through the recurrent layer. When the recurrent layer needs no gradients, it uses up to 32 timesteps per block and splits the remainder into powers of two so different sequence lengths can reuse compiled graphs. A two-layer LSTM combines both layers for a single timestep, including the state-feedback rollout in VEMG2Pose. Both forms use biases, one direction and zero dropout.
 
 The helper uses the native module call when hooks are active, and runs ordinary PyTorch operations under autocast, inference mode and forward-mode differentiation. Scripted or exported models retain the stock recurrent layer. When a backward pass requests higher-order derivatives it differentiates the original gate arithmetic. Selected modules keep their parameter objects and names.
 

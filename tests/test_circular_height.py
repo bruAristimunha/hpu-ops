@@ -90,12 +90,27 @@ def test_lazy_mode_uses_native_registration(monkeypatch):
         undo()
 
 
-def test_other_gaudi_generations_keep_native_registration(monkeypatch):
+def test_generation_lookup_is_deferred_and_other_generations_use_native(monkeypatch):
     monkeypatch.setattr(tpc, "lazy_mode", lambda: False)
-    monkeypatch.setattr(tpc, "_gaudi2", lambda: False)
+    queries = []
+    registered = []
 
-    def unexpected_registration(*args):
-        pytest.fail("Installed a Gaudi2-only correction on another generation")
+    def first_generation():
+        queries.append(True)
+        return False
 
-    monkeypatch.setattr(composite, "register_kernels", unexpected_registration)
-    composite.install_circular_height("hpu")()
+    def record(device_type, kernels):
+        assert device_type == "hpu"
+        registered.extend(kernel for _, _, kernel in kernels)
+        return lambda: None
+
+    monkeypatch.setattr(tpc, "_gaudi2", first_generation)
+    monkeypatch.setattr(composite, "register_kernels", record)
+    undo = composite.install_circular_height("hpu")
+    assert not queries
+    x = torch.randn(2, 3, 5, 7, requires_grad=True)
+    before = _STATE["calls"]["circular_pad_height"]
+    pad = (0, 0, 2, 2)
+    assert torch.equal(registered[0](x, pad), F.pad(x, pad, mode="circular"))
+    assert len(queries) == 1 and _STATE["calls"]["circular_pad_height"] == before
+    undo()
