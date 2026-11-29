@@ -50,20 +50,18 @@ def _call(op, a, b, lazy):
 
 
 def _output_strides(a, b, shape):
-    from torch._prims_common import (
-        is_non_overlapping_and_dense,
-        make_channels_last_2d_strides_for,
-        make_contiguous_strides_for,
-    )
+    from torch import _prims_common as prims
 
     # Match TensorIteratorBase's fast setup when every input already has the output shape.
     if a.shape == b.shape:
         if a.is_contiguous() and b.is_contiguous():
-            return make_contiguous_strides_for(shape)
+            return prims.make_contiguous_strides_for(shape)
         if a.is_contiguous(memory_format=torch.channels_last) and b.is_contiguous(memory_format=torch.channels_last):
-            return make_channels_last_2d_strides_for(shape)
-        if a.stride() == b.stride() and is_non_overlapping_and_dense(a):
-            return a.stride()
+            return prims.make_channels_last_2d_strides_for(shape)
+        if a.stride() == b.stride():
+            is_dense = getattr(prims, "is_non_overlapping_and_dense", None) or prims.is_non_overlapping_and_dense_or_false
+            if is_dense(a):
+                return a.stride()
 
     def aligned(t):
         pad = len(shape) - t.ndim
@@ -96,7 +94,7 @@ def _output_strides(a, b, shape):
                 axes[prior], axes[current] = axes[current], axes[prior]
                 current = prior
     if axes == list(reversed(range(len(shape)))):
-        return make_contiguous_strides_for(shape)
+        return prims.make_contiguous_strides_for(shape)
     strides = [0] * len(shape)
     step = 1
     for axis in axes:
