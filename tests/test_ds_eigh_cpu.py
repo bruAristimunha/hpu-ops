@@ -1,7 +1,9 @@
 """#64: double-single eigenvalue refinement (CPU stand-in, float64 references)."""
+import pytest
 import torch
+from test_cpu import compiled, cpu_as_hpu, ops
 
-from hpu_ops import ds_eigh
+from hpu_ops import ds_eigh, eigh, tpc
 
 
 def _ill_conditioned(n=32, seed=0):
@@ -15,18 +17,14 @@ def test_ds_refine_beats_float32_on_ill_conditioned_spectra():
     A, d = _ill_conditioned()
     w32, V32 = torch.linalg.eigh(A.float())
     err32 = float((w32.double() - d).abs().max() / d.abs().max())
-    # Rayleigh alone is limited by the fp32 vectors; refine them, then re-quote
     refined, V2 = ds_eigh.ds_refine_vectors(A, w32, V32)
     err_ds = float((refined - d).abs().max() / d.abs().max())
     print(f"fp32 eigh err {err32:.3e}  DS refined err {err_ds:.3e}")
-    # the refined eigenvalues sit at the float32 storage floor (~1 ulp of the largest
-    # eigenvalue): the vectors any consumer can store are float32, so no on-card route
-    # can quote better eigenvalues than this
-    assert err_ds < err32 * 0.9  # platform Jacobi accuracy varies; DS must simply beat it
+    assert err_ds < err32 * 0.9  # the CPU retains both parts of the float64 result
     assert err_ds < 2e-7
     _, V64 = torch.linalg.eigh(A)
     align = (V2.double() * V64).sum(-2).abs()
-    assert float(align.min()) > 0.99999  # one inverse-iteration step: ~1e-3 deg worst vector
+    assert float(align.min()) > 0.99999
 
 
 def test_ds_split_and_arithmetic_round_trip():
@@ -40,3 +38,99 @@ def test_ds_split_and_arithmetic_round_trip():
     ph, pl = ds_eigh.ds_matmul(ah, al, bh, bl)
     err = float(((ph.double() + pl.double()) - a @ a).abs().max() / (a @ a).abs().max())
     assert err < 1e-13
+
+
+@pytest.mark.parametrize("uplo", ["l", "U"])
+@pytest.mark.parametrize("compile_step", [False, True])
+def test_ds_eigh_dispatch_preserves_triangle_dtype_and_derivative(monkeypatch, uplo, compile_step):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    monkeypatch.setattr(eigh, "_EIGH", tpc.eigh_reference)
+    a = torch.tensor([[2., .4], [.4, 1.]], dtype=torch.float64)
+    batch = torch.stack([a, -a, torch.eye(2, dtype=a.dtype)])
+    stored = batch.clone()
+    row, col = (0, 1) if uplo == "l" else (1, 0)
+    stored[..., row, col] = float("nan")
+    x = stored.requires_grad_()
+    ref = torch.linalg.eigvalsh(batch)
+    nodes = []
+
+    def decompose(t):
+        return torch.linalg.eigh(t, UPLO=uplo)
+
+    with cpu_as_hpu(eigh.install_eigh) as calls:
+        w, v = (compiled(decompose, nodes) if compile_step else decompose)(x)
+        if compile_step:
+            assert "hpu_ops.eigh_card.default" in ops(nodes)
+        else:
+            assert calls["eigh_ds"]
+        torch.testing.assert_close(w, ref, atol=3e-7, rtol=3e-7)
+        assert v.dtype == x.dtype
+        torch.testing.assert_close((v * w.unsqueeze(-2)) @ v.mT, batch, atol=5e-7, rtol=5e-7)
+        vals = torch.linalg.eigvalsh(x, UPLO=uplo)
+        grad, = torch.autograd.grad(vals.square().sum(), x)
+        torch.testing.assert_close(vals, ref, atol=3e-7, rtol=3e-7)
+        torch.testing.assert_close(grad, 2 * batch, atol=8e-7, rtol=8e-7)
+
+
+def test_ds_routes_empty_and_invalid_shapes_to_torch(monkeypatch):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    with cpu_as_hpu(eigh.install_eigh) as calls:
+        for shape in ((0, 2, 2), (3, 0, 0)):
+            w, v = torch.linalg.eigh(torch.empty(shape, dtype=torch.float64))
+            assert w.shape == shape[:-1] and v.shape == shape and v.dtype == w.dtype == torch.float64
+        for shape in ((3,), (2, 3)):
+            with pytest.raises(RuntimeError, match="square|dimensions"):
+                torch.linalg.eigvalsh(torch.ones(shape, dtype=torch.float64))
+        assert not calls["eigh_ds"]
+
+
+def test_compiled_ds_eigenvector_gradient(monkeypatch):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    x = torch.tensor([[.3, .5], [.5, 1.5]], dtype=torch.float64, requires_grad=True)
+
+    def loss(t):
+        w, v = torch.linalg.eigh(t)
+        return (v[0].square() * w.square()).sum()
+
+    ref, = torch.autograd.grad(loss(x), x)
+    with cpu_as_hpu(eigh.install_eigh):
+        got, = torch.autograd.grad(compiled(loss, [])(x), x)
+    torch.testing.assert_close(got, ref, atol=5e-7, rtol=5e-7)
+
+
+def test_ds_requires_enabled_gaudi2_kernel(monkeypatch):
+    x = torch.eye(2, dtype=torch.float64)
+    takes = eigh._tpc_takes("hpu")
+    monkeypatch.setattr(eigh, "_is_gaudi1", lambda: False)
+    monkeypatch.setattr(tpc, "ready", lambda: True)
+    monkeypatch.delenv("HPU_OPS_EIGH_DS", raising=False)
+    assert not takes(x)
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    assert takes(x)
+    monkeypatch.setattr(eigh, "_is_gaudi1", lambda: True)
+    assert not takes(x)
+    monkeypatch.setattr(eigh, "_is_gaudi1", lambda: False)
+    monkeypatch.setattr(tpc, "ready", lambda: False)
+    assert not takes(x)
+
+
+def test_traced_complex_eigh_preserves_native_kernel(monkeypatch):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    x = torch.tensor([[1, 1j], [-1j, 2]], dtype=torch.complex64)
+    ref = torch.linalg.eigvalsh(x)
+    nodes = []
+    with cpu_as_hpu(eigh.install_eigh):
+        got = compiled(torch.linalg.eigvalsh, nodes)(x)
+    assert "aten._linalg_eigh.default" in ops(nodes)
+    torch.testing.assert_close(got, ref)
+
+
+def test_dynamic_batch_preserves_compiled_eigh(monkeypatch):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    x = torch.eye(3, dtype=torch.float64).repeat(4, 1, 1)
+    nodes = []
+    with cpu_as_hpu(eigh.install_eigh):
+        run = compiled(torch.linalg.eigvalsh, nodes, dynamic=True)
+        for batch in (x, x[:2]):
+            torch.testing.assert_close(run(batch), torch.ones_like(batch[..., 0]))
+    assert "hpu_ops.eigh_card.default" in ops(nodes)
