@@ -40,6 +40,43 @@ def test_ds_split_and_arithmetic_round_trip():
     assert err < 1e-13
 
 
+@pytest.mark.parametrize("k", [0, 1, 5, 6])
+def test_ds_matmul_broadcasts_noncontiguous_matrices(k):
+    g = torch.Generator().manual_seed(18)
+    a = torch.randn(2, 1, k, 3, dtype=torch.float64, generator=g).mT
+    b = torch.randn(1, 4, 2, k, dtype=torch.float64, generator=g).mT
+    hi, lo = ds_eigh.ds_matmul(*ds_eigh.ds_split(a), *ds_eigh.ds_split(b))
+    torch.testing.assert_close(hi.double() + lo.double(), a @ b, rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize("a_shape,b_shape", [((2, 0, 7), (7, 3)), ((2, 3, 7), (7, 0)), ((0, 3, 7), (7, 2))])
+def test_ds_matmul_empty_output_preserves_gradients(a_shape, b_shape):
+    a, b = torch.ones(a_shape, requires_grad=True), torch.ones(b_shape, requires_grad=True)
+    hi, lo = ds_eigh.ds_matmul(a, torch.zeros_like(a), b, torch.zeros_like(b))
+    ref = a @ b
+    assert hi.shape == lo.shape == ref.shape
+    got = torch.autograd.grad((hi + lo).sum(), (a, b))
+    torch.testing.assert_close(got, torch.autograd.grad(ref.sum(), (a, b)))
+
+
+@pytest.mark.parametrize("limit,product_sizes", [(60, [60]), (59, [12] * 5)])
+def test_ds_matmul_bounds_tree_storage_and_preserves_cancellation(monkeypatch, limit, product_sizes):
+    a = torch.tensor([2**24, 1, -2**24, .75, .25], dtype=torch.float64).expand(2, 3, 5)
+    b = torch.ones(1, 5, 2, dtype=a.dtype)
+    sizes = []
+    multiply = ds_eigh.ds_mul
+
+    def record(ah, al, bh, bl):
+        sizes.append(torch.broadcast_shapes(ah.shape, bh.shape).numel())
+        return multiply(ah, al, bh, bl)
+
+    monkeypatch.setattr(ds_eigh, "_MAX_TREE_ELEMENTS", limit)
+    monkeypatch.setattr(ds_eigh, "ds_mul", record)
+    hi, lo = ds_eigh.ds_matmul(*ds_eigh.ds_split(a), *ds_eigh.ds_split(b))
+    assert sizes == product_sizes
+    torch.testing.assert_close(hi.double() + lo.double(), torch.full((2, 3, 2), 2., dtype=a.dtype), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("uplo", ["l", "U"])
 @pytest.mark.parametrize("compile_step", [False, True])
 def test_ds_eigh_dispatch_preserves_triangle_dtype_and_derivative(monkeypatch, uplo, compile_step):
