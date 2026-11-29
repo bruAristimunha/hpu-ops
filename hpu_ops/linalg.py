@@ -1019,7 +1019,10 @@ def install_cholesky_ex(device_type):
         if supported(A):
             count("cholesky_ex")
             return _cholesky_ex_card(A, upper, check_errors)
-        return _on_cpu(op, (A,), dict(upper=upper, check_errors=check_errors))
+        factor, status = _on_cpu(op, (A,), dict(upper=upper, check_errors=check_errors))
+        # The lazy bridge transfers host results in contiguous order. Restore
+        # LAPACK's column-major factor for consumers above the TPC size bound.
+        return factor.mT.contiguous().mT, status
 
     def write_out(A, *, upper=False, check_errors=False, L, info):
         if (not supported(A) or A.device != L.device or A.device != info.device
