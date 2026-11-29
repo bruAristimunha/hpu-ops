@@ -130,6 +130,45 @@ def test_cholesky_batch_equals_dim_matches_torch(n, upper):
     compare(f, linalg.install_cholesky, A, name="cholesky")
 
 
+@pytest.mark.parametrize("batch", [(), (3,), (1, 2)])
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_factor_has_native_column_major_strides(batch, upper):
+    a = spd(*batch, n=3, dtype=torch.float32)
+    unused = torch.randn_like(a).tril(-1) if upper else torch.randn_like(a).triu(1)
+    a = a + unused
+    for matrix in (a, a.mT.contiguous().mT):
+        reference = torch.linalg.cholesky(matrix, upper=upper)
+        with cpu_as_hpu(linalg.install_cholesky):
+            factor = torch.linalg.cholesky(matrix, upper=upper)
+        torch.testing.assert_close(factor, reference, check_stride=True)
+        assert factor.storage_offset() == 0
+
+
+@pytest.mark.parametrize("shape", [(3, 3, 3), (1, 2, 4, 4)])
+@pytest.mark.parametrize("upper", [False, True])
+def test_traced_cholesky_column_major_factor_and_gram_from_row_major_kernel(shape, upper):
+    # Reproduce the 1.21.4 bridge's lower-only row-major factor. AOT and torch.linalg
+    # expect column-major matrices even when a Gram product and its transposes save them.
+    x = spd(*shape[:-2], n=shape[-1], dtype=torch.float32)
+    unused = torch.randn_like(x).tril(-1) if upper else torch.randn_like(x).triu(1)
+    x = (x + unused).requires_grad_()
+    x_ref = x.detach().requires_grad_()
+    ref = torch.linalg.cholesky(x_ref, upper=upper)
+
+    def row_major_lower(matrix, *, upper):
+        assert not upper
+        return torch.linalg.cholesky(matrix).contiguous()
+
+    factor = linalg._TracedCholesky.apply(row_major_lower, x, upper)
+    torch.testing.assert_close(factor, ref, check_stride=True)
+    gram = factor.mT @ factor if upper else factor @ factor.mT
+    ref_gram = ref.mT @ ref if upper else ref @ ref.mT
+    upstream = (torch.randn_like(gram), torch.randn_like(factor))
+    got = torch.autograd.grad((gram, factor), x, upstream)
+    want = torch.autograd.grad((ref_gram, ref), x_ref, upstream)
+    torch.testing.assert_close(got, want)
+
+
 def test_cholesky_compiled_batch_equals_dim_matches_torch():
     torch.manual_seed(0)
     A = spd(22, n=22, dtype=torch.float32)

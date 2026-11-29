@@ -857,6 +857,169 @@ def test_sdpa_math_head_shapes(heads, gqa):
     torch.testing.assert_close(got_grads, grads)
 
 
+@pytest.mark.parametrize("mask_shape,score_heads", [((7, 1, 3, 5), 2), ((1, 1, 2, 3, 5), 2), ((1, 4, 3, 5), 1)])
+@pytest.mark.parametrize("boolean", [False, True])
+def test_sdpa_eager_mask_cannot_enlarge_attention_weights(mask_shape, score_heads, boolean):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.randn(1, score_heads, 3, 4)
+    k = torch.randn(1, score_heads, 5, 4)
+    v = torch.randn(1, score_heads, 5, 6)
+    mask = torch.randn(mask_shape)
+    mask = mask > 0 if boolean else mask
+    with sdpa_kernel(SDPBackend.MATH), pytest.raises(RuntimeError, match="broadcast shape"):
+        F.scaled_dot_product_attention(q, k, v, mask)
+    with cpu_as_hpu(composite.install_sdpa), pytest.raises(RuntimeError, match="broadcast shape"):
+        F.scaled_dot_product_attention(q, k, v, mask)
+
+
+@pytest.mark.parametrize("transform", ["vmap", "compile"])
+def test_sdpa_mask_broadcast_matches_native_transforms(transform):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.randn(1, 2, 3, 4)
+    k = torch.randn(1, 2, 5, 4)
+    v = torch.randn(1, 2, 5, 6)
+    shape = (2, 7, 1, 3, 5) if transform == "vmap" else (7, 1, 3, 5)
+    mask = torch.randn(shape, requires_grad=True)
+
+    def run(attention=F.scaled_dot_product_attention):
+        def with_mask(bias):
+            return attention(q, k, v, bias)
+
+        call = torch.vmap(with_mask) if transform == "vmap" else torch.compile(with_mask, backend="aot_eager")
+        out = call(mask)
+        return out, torch.autograd.grad(out.sum(), mask)[0]
+
+    torch._dynamo.reset()
+    try:
+        with sdpa_kernel(SDPBackend.MATH):
+            reference = run()
+        torch._dynamo.reset()
+        with sdpa_kernel(SDPBackend.MATH), cpu_as_hpu(composite.install_sdpa) as calls:
+            actual = run()
+            if transform == "vmap":
+                # The public vmap dispatch rule can run above the device key. Check the math function itself too.
+                torch.testing.assert_close(run(composite.sdpa_math), reference)
+            else:
+                assert calls["sdpa"] > 0
+        torch.testing.assert_close(actual, reference)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("mask_kind", ["none", "boolean", "input", "float32"])
+def test_sdpa_respects_reduced_precision_math_setting(dtype, mask_kind):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    rng = torch.Generator().manual_seed(17)
+    q, k, v = [torch.randn(2, 4, n, d, generator=rng).to(dtype).requires_grad_()
+               for n, d in ((5, 8), (7, 8), (7, 9))]
+    mask = None
+    if mask_kind != "none":
+        raw = torch.randn(1, 1, 5, 7, generator=rng)
+        mask_dtype = torch.float32 if mask_kind == "float32" else dtype
+        mask = raw > 0 if mask_kind == "boolean" else raw.to(mask_dtype).requires_grad_()
+    trainable = (q, k, v, mask) if mask is not None and mask.requires_grad else (q, k, v)
+    grad = torch.randn(2, 4, 5, 9, generator=rng).to(dtype)
+
+    def evaluate():
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return (out, *torch.autograd.grad(out, trainable, grad))
+
+    settings = torch.backends.cuda
+    previous = settings.fp16_bf16_reduction_math_sdp_allowed()
+    try:
+        reference = []
+        for reduced in (False, True):
+            settings.allow_fp16_bf16_reduction_math_sdp(reduced)
+            with sdpa_kernel(SDPBackend.MATH):
+                want = evaluate()
+            with cpu_as_hpu(composite.install_sdpa) as calls:
+                got = evaluate()
+                assert calls["sdpa"] == 1
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            reference.append(want[0])
+        assert not torch.equal(*reference)
+    finally:
+        settings.allow_fp16_bf16_reduction_math_sdp(previous)
+
+
+@pytest.mark.parametrize("float32_mask", [False, True])
+def test_sdpa_compiled_reduced_precision_mask_dtype(float32_mask):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    x = torch.randn(1, 2, 3, 4, dtype=torch.bfloat16, requires_grad=True)
+    mask = torch.randn(1, 1, 3, 3, dtype=torch.float32 if float32_mask else x.dtype, requires_grad=True)
+
+    def attention(q, bias):
+        return F.scaled_dot_product_attention(q, q, q, attn_mask=bias)
+
+    def evaluate():
+        torch._dynamo.reset()
+        fn = torch.compile(attention, backend="aot_eager", dynamic=False)
+        if float32_mask:
+            # ATen's out-of-place mask addition promotes the weights above the value dtype.
+            with pytest.raises(RuntimeError):
+                fn(x, mask)
+            return None
+        out = fn(x, mask)
+        return (out, *torch.autograd.grad(out.sum(), (x, mask)))
+
+    settings = torch.backends.cuda
+    previous = settings.fp16_bf16_reduction_math_sdp_allowed()
+    try:
+        settings.allow_fp16_bf16_reduction_math_sdp(True)
+        with sdpa_kernel(SDPBackend.MATH):
+            want = evaluate()
+        with sdpa_kernel(SDPBackend.MATH), cpu_as_hpu(composite.install_sdpa):
+            got = evaluate()
+        if want is not None:
+            torch.testing.assert_close(got, want, atol=0, rtol=0)
+    finally:
+        settings.allow_fp16_bf16_reduction_math_sdp(previous)
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy", "compiled"])
+def test_sdpa_gaudi2_all_masked_rows_keep_finite_gradients(monkeypatch, mode):
+    from hpu_ops import tpc
+
+    q, k, v = [torch.randn(2, 3, n, d, requires_grad=True) for n, d in ((3, 4), (5, 4), (5, 6))]
+    mask = torch.tensor([[False] * 5, [True, False, True, False, True], [True] * 5])
+    grad = torch.randn(2, 3, 3, 6)
+
+    def evaluate(fn):
+        out = fn(q, k, v, mask)
+        return (out, *torch.autograd.grad(out, (q, k, v), grad))
+
+    want = evaluate(composite.sdpa_math)
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: mode == "lazy")
+    torch._dynamo.reset()
+    try:
+        fn = (torch.compile(composite.sdpa_math, backend="aot_eager", fullgraph=True) if mode == "compiled"
+              else composite.sdpa_math)
+        got = evaluate(fn)
+        torch.testing.assert_close(got, want)
+        assert not got[0][:, :, 0].any() and not got[1][:, :, 0].any()
+    finally:
+        torch._dynamo.reset()
+
+
+def test_sdpa_row_guard_preserves_genuine_nans(monkeypatch):
+    from hpu_ops import tpc
+
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: True)
+    scores = torch.tensor([[-torch.inf, -torch.inf], [-torch.inf, torch.nan], [1., 2.]])
+    torch.testing.assert_close(composite._sdpa_softmax(scores), torch.ops.aten._safe_softmax(scores, -1),
+                               equal_nan=True)
+
+
 def test_sdpa_math_invalid_dtypes_keep_native_errors():
     x = torch.randn(2, 3, 4)
     mask = torch.ones(3, 3, dtype=torch.float64)
