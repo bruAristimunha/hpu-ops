@@ -278,13 +278,15 @@ def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
             if attn_mask.dtype == torch.bool:
                 attn_mask = torch.zeros_like(attn_mask, dtype=dtype).masked_fill(~attn_mask, float("-inf"))
             mask = attn_mask.to(dtype)
-            # ATen adds into the existing scores. Tensor transforms use an out-of-place
-            # add so a mask can carry a vmap dimension absent from Q and K.
-            if (torch.compiler.is_compiling() or torch._C._dispatch_isTensorSubclassLike(scores)
-                    or torch._C._dispatch_isTensorSubclassLike(mask)):
-                scores = scores + mask
-            else:
-                scores.add_(mask)
+            # Lazy add_ accepts an extra leading singleton. Match ATen's eager shape
+            # check before adding. Transformed tensors may carry extra vmap dimensions.
+            if (not torch.compiler.is_compiling() and not torch._C._dispatch_isTensorSubclassLike(scores)
+                    and not torch._C._dispatch_isTensorSubclassLike(mask)):
+                broadcast_shape = torch._C._infer_size(scores.shape, mask.shape)
+                if broadcast_shape != scores.shape:
+                    raise RuntimeError(f"output with shape {list(scores.shape)} doesn't match the broadcast shape "
+                                       f"{list(broadcast_shape)}")
+            scores = scores + mask
         weights = aten._safe_softmax.default(scores, -1)
         if dropout_p:
             # Habana's lazy SDPA segfaults with dropout (TransformerEncoderLayer in train
