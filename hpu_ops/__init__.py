@@ -252,6 +252,7 @@ def _enable():
             # #121: Habana's compiled unfold/diagonal decompositions emit as_strided on dense
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
+            undo = chain([undo, habana_patch.patch_seanet_backward()])
             undo = chain([undo, habana_patch.patch_channel_glu_decomposition()])
             if _lazy():  # Habana's compile backend does not run in lazy mode: uncompiled with one warning (or raise)
                 undo = chain([undo, lazy_compile.install(lazy_compile.NAME)])
@@ -374,7 +375,7 @@ def compile(model, example_input, device="hpu", dynamic=False):
     ``torch.compile(backend="hpu_backend", dynamic=False)``. Static compile is the fastest
     measured mode for EEGNet (6.28 vs eager 10.94 ms/step), Deep4Net (8.52 vs 15.83), ATCNet
     (53.95 vs 114.02) and EpiNT (37.42 vs 61.81); it is not universal — GCNsNet and VEMG2Pose
-    run fastest lazy, and BrainTokenizer/BBL only segmented lazy (COMPATIBILITY.md)."""
+    run fastest lazy, and BBL completes with segmented lazy (COMPATIBILITY.md)."""
     enable()
     params = list(model.parameters())
     if any(isinstance(p, torch.nn.parameter.UninitializedParameter) and p.device.type != "cpu"
@@ -384,12 +385,17 @@ def compile(model, example_input, device="hpu", dynamic=False):
     if not params or any(p.device.type == "cpu" for p in params):
         materialize(model, example_input)
     model = model.to(device)
-    if dynamic:
-        warnings.warn("hpu_ops.compile: on Habana bridge 1.21.4, changing the batch size "
-                      "under dynamic=True can produce incorrect Conv2d values or fail during "
-                      "backward (#42). Use dynamic=False for those workloads.", stacklevel=2)
+    backend = "hpu_backend"
+    if dynamic is not False:
+        from . import habana_patch
+
+        backend = habana_patch.dynamic_compile_backend()
+        if dynamic and backend != "hpu_backend":
+            warnings.warn("hpu_ops.compile: some training graphs on Habana bridge 1.21.4 "
+                          "have failed during backward after a batch-size change (#42). "
+                          "Use dynamic=False if training these graphs.", stacklevel=2)
     torch._dynamo.reset()  # global: other compiled models in the process recompile on next call
-    return torch.compile(model, backend="hpu_backend", dynamic=dynamic)
+    return torch.compile(model, backend=backend, dynamic=dynamic)
 
 
 def compile_children(model, example_input=None, device="hpu", depth=1, match=None):

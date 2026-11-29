@@ -9,6 +9,10 @@ import os
 import torch
 
 
+# One float32 tensor of all pairwise products occupies at most 4 MiB.
+_MAX_TREE_ELEMENTS = 1 << 20
+
+
 def two_sum(a, b):
     """Knuth's error-free transformation: (s, e) with s + e == a + b exactly (float32)."""
     s = a + b
@@ -40,13 +44,31 @@ def ds_mul(ah, al, bh, bl):
     return hi, lo
 
 
+def _tree_matmul(ah, al, bh, bl):
+    """Form all Dekker products as (..., k, m, n) and sum adjacent pairs at each level."""
+    hi, lo = ds_mul(ah.mT.unsqueeze(-1), al.mT.unsqueeze(-1), bh.unsqueeze(-2), bl.unsqueeze(-2))
+    k = hi.size(-3)
+    while k > 1:
+        end = k - k % 2
+        pair_hi, pair_lo = ds_add(hi[..., :end:2, :, :], lo[..., :end:2, :, :],
+                                  hi[..., 1:end:2, :, :], lo[..., 1:end:2, :, :])
+        if k % 2:
+            pair_hi = torch.cat((pair_hi, hi[..., -1:, :, :]), dim=-3)
+            pair_lo = torch.cat((pair_lo, lo[..., -1:, :, :]), dim=-3)
+        hi, lo = pair_hi, pair_lo
+        k = (k + 1) // 2
+    return hi.squeeze(-3), lo.squeeze(-3)
+
+
 def ds_matmul(ah, al, bh, bl):
-    """DS matmul with compensated accumulation over the contraction axis: each product
-    is a Dekker pair and the running sum a DS accumulator, so the result carries ~48-bit
-    accuracy (a plain fp32 matmul's accumulation error, ~1e-7, would swamp it)."""
-    k = ah.shape[-1]
+    """DS matmul with compensated products and sums. Use a tree for small products
+    and stream the contraction one output-sized slice at a time for larger ones."""
+    m, k, n = ah.size(-2), ah.size(-1), bh.size(-1)
     batch = torch.broadcast_shapes(ah.shape[:-2], bh.shape[:-2])
-    hi = ah.new_zeros((*batch, ah.shape[-2], bh.shape[-1]))
+    product_elements = batch.numel() * m * k * n
+    if 0 < product_elements <= _MAX_TREE_ELEMENTS:
+        return _tree_matmul(ah, al, bh, bl)
+    hi = ah.new_zeros((*batch, m, n))
     lo = torch.zeros_like(hi)
     for i in range(k):
         ph, pl = ds_mul(ah[..., :, i : i + 1], al[..., :, i : i + 1],
