@@ -876,6 +876,44 @@ def test_full_precision_addmm_only_computes_the_requested_product(op, shape):
     assert "aten::matmul" not in {event.key for event in profile.key_averages()}
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_baddbmm_full_bias_inference_copies(monkeypatch, lazy):
+    monkeypatch.setattr(hpu_ops.tpc, "lazy_mode", lambda: lazy)
+    op = torch.ops.aten.baddbmm
+    bias, left, right = (torch.randn(*shape) for shape in ((2, 3, 5), (2, 3, 4), (2, 4, 5)))
+    kwargs = dict(beta=-4.775, alpha=2.0315)
+
+    def profile(fn):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            value = fn()
+        return value, sum(e.count for e in prof.key_averages() if e.key == "aten::copy_")
+
+    with torch.inference_mode():
+        if lazy:
+            key = torch._C.DispatchKey.CompositeExplicitAutogradNonFunctional
+            expected, copies = profile(lambda: op.default._op_dk(key, bias, left, right, **kwargs))
+        else:
+            out = torch.empty_like(bias)
+            expected, copies = profile(lambda: op.out(bias, left, right, out=out, **kwargs))
+        with cpu_as_hpu(composite.install_addmm):
+            actual, actual_copies = profile(lambda: torch.baddbmm(bias, left, right, **kwargs))
+    torch.testing.assert_close(actual, expected)
+    assert actual_copies == copies
+
+
+def test_baddbmm_inference_noncontiguous_and_broadcast_bias():
+    bias, left, right = (torch.randn(*shape).mT for shape in ((2, 5, 3), (2, 4, 3), (2, 5, 4)))
+    with torch.inference_mode():
+        for b in (bias, bias[0, 0], bias[:1, :, :1]):
+            expected = torch.baddbmm(b, left, right)
+            with cpu_as_hpu(composite.install_addmm):
+                actual = torch.baddbmm(b, left, right)
+            torch.testing.assert_close(actual, expected)
+            assert actual.stride() == expected.stride()
+        with cpu_as_hpu(composite.install_addmm), pytest.raises(RuntimeError):
+            torch.baddbmm(bias, left, right[:1])
+
+
 def test_bf16_ns5_five_steps_match_aten():
     """#114 reproducer shape: five Newton-Schulz iterations in bf16 stay on ATen's result
     (stand-in tolerance is trajectory noise: bf16 rounding flips with summation order;
