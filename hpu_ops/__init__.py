@@ -134,6 +134,7 @@ undefined symbol in the recipe compiler, ``torch.ops.hpu.weight_permutation`` mi
 Masked attention needs a Habana setting that is read when its library loads, so it must be exported before Python
 starts. The setting is per bridge version, listed in the README; ``enable()`` warns when it did not take effect.
 """
+import functools
 import os
 import warnings
 
@@ -398,7 +399,8 @@ def compile_children(model, example_input=None, device="hpu", depth=1, match=Non
     sit inside one child (a residual block's two convolution branches fan into one backward
     the recipe rejects; each branch alone compiles). No ``torch._dynamo.reset()`` between
     modules. Pair with ``materialize`` semantics as in ``compile`` when ``example_input`` is
-    given. Returns the model, with those modules replaced by their compiled forms."""
+    given. Selected children compile in place, preserving iteration, parameter names and
+    shared references. For a container without a forward, compile its members."""
     enable()
     if example_input is not None:
         params = list(model.parameters())
@@ -407,11 +409,16 @@ def compile_children(model, example_input=None, device="hpu", depth=1, match=Non
     model = model.to(device)
 
     def walk(module, level, prefix=""):
-        for name, child in list(module.named_children()):
+        for name, child in module.named_children():
             qualified = f"{prefix}{name}"
             if level == depth and (match is None or match in qualified):
-                setattr(module, name, torch.compile(child, backend="hpu_backend", dynamic=False))
-            else:
+                if getattr(child.forward, "__func__", None) is torch.nn.Module.forward:
+                    walk(child, level, qualified + ".")
+                else:
+                    # PyTorch 2.6 skips stock nn layers when compiling _call_impl directly.
+                    call = functools.partial(child._call_impl)
+                    child._compiled_call_impl = torch.compile(call, backend="hpu_backend", dynamic=False)
+            elif level < depth:
                 walk(child, level + 1, qualified + ".")
 
     walk(model, 1)
