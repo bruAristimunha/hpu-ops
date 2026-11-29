@@ -128,6 +128,54 @@ def test_inference_freezes_and_wraps():
     assert all(not p.requires_grad for p in model.parameters())
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("outer_inference", [False, True])
+def test_inference_runs_frozen_with_ordinary_outputs(monkeypatch, lazy, outer_inference):
+    compile_fn = torch.compile
+    monkeypatch.setattr(torch, "compile",
+                        lambda model, **kwargs: compile_fn(model, backend="aot_eager", dynamic=False))
+    model = torch.nn.LazyLinear(2) if lazy else torch.nn.Linear(3, 2)
+    with torch.inference_mode(outer_inference):
+        x = torch.randn(2, 3)
+        run = hpu_ops.inference(model, x, device="cpu")
+        result = run(x)
+        assert torch.is_inference_mode_enabled() == outer_inference
+    assert not result.is_inference() and not result.requires_grad
+    assert all(not p.requires_grad and not p.is_inference() for p in model.parameters())
+    torch.testing.assert_close(result, model(x))
+
+
+def test_inference_accepts_lazy_weights_and_buffers_created_in_inference_mode(monkeypatch):
+    monkeypatch.setattr(torch, "compile", lambda model, **kwargs: model)
+    with torch.inference_mode():
+        model = torch.nn.Sequential(torch.nn.LazyBatchNorm1d(), torch.nn.LazyLinear(2))
+        x = torch.randn(2, 3)
+    run = hpu_ops.inference(model, x, device="cpu")
+    torch.testing.assert_close(run(x), model(x))
+
+
+def test_inference_materializes_mutable_buffers_and_freezes_new_parameters(monkeypatch):
+    class CachedLinear(torch.nn.LazyLinear):
+        cls_to_become = None
+
+        def initialize_parameters(self, x):
+            super().initialize_parameters(x)
+            self.scale = torch.nn.Parameter(torch.ones(self.out_features))
+            self.register_buffer("calls", torch.tensor(0))
+
+        def forward(self, x):
+            self.calls.add_(1)
+            return super().forward(x) * self.scale
+
+    monkeypatch.setattr(torch, "compile", lambda model, **kwargs: model)
+    model = CachedLinear(2)
+    x = torch.randn(3, 4)
+    with torch.inference_mode():
+        run = hpu_ops.inference(model, x, device="cpu")
+    torch.testing.assert_close(run(x), model(x))
+    assert not model.scale.requires_grad
+
+
 def test_mixed_train_eval_modes_preserved():
     model = torch.nn.Sequential(torch.nn.BatchNorm1d(4), torch.nn.LazyLinear(2))
     model.train()

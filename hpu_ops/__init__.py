@@ -291,14 +291,14 @@ def materialize(model, example_input):
     ``model.to("hpu")`` then keeps the allocated shapes. A model without lazy parameters is
     returned unchanged (no forward runs). Raises ``RuntimeError`` naming the parameters a
     forward did not reach."""
-    uninit = [name for name, p in model.named_parameters()
+    uninit = [p for p in model.parameters()
               if isinstance(p, torch.nn.parameter.UninitializedParameter)]
     off_cpu = [name for name, p in model.named_parameters()
                if isinstance(p, torch.nn.parameter.UninitializedParameter) and p.device.type != "cpu"]
     if off_cpu:
         raise RuntimeError(f"hpu_ops.materialize: {off_cpu} are uninitialized off the CPU; "
                            "materialize before moving the model")
-    uninit += [f"{name} (buffer)" for name, b in model.named_buffers()
+    uninit += [b for b in model.buffers()
                if isinstance(b, torch.nn.parameter.UninitializedBuffer)]
     shells = [name for module in model.modules()
               if isinstance(module, torch.nn.modules.lazy.LazyModuleMixin)
@@ -312,7 +312,9 @@ def materialize(model, example_input):
     modes = [(module, module.training) for module in model.modules()]
     model.eval()
     try:
-        with torch.no_grad():
+        # Lazy tensors created in inference mode require that mode for their in-place initialization.
+        inference = torch.is_inference_mode_enabled() or any(t.as_subclass(torch.Tensor).is_inference() for t in uninit)
+        with torch.inference_mode(inference), torch.no_grad():
             model(example_input)
     finally:
         for module, training in modes:
@@ -429,15 +431,18 @@ def inference(model, example_input, device="hpu"):
     """Compiled inference that runs: ``compile`` the frozen eval model and call it under
     ``torch.no_grad()``. Habana's recipe compiler rejects ``inference_mode`` graphs
     (``synStatus 26``, EpiNT) while the same graph compiles under ``no_grad``; for a frozen
-    eval model the two are semantically identical, and outputs are ordinary tensors.
+    eval model this keeps newly computed outputs as ordinary tensors.
     Returns a callable wrapping the compiled model."""
-    model = model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-    compiled_model = compile(model, example_input, device=device, dynamic=False)
+    # Materialization and the device transfer must also create ordinary, mutable tensors.
+    with torch.inference_mode(False), torch.no_grad():
+        model = model.eval()
+        for p in model.parameters():
+            p.requires_grad = False  # LazyLinear supports setting the flag before its first forward.
+        compiled_model = compile(model, example_input, device=device, dynamic=False)
+        model.requires_grad_(False)  # A lazy module can register new parameters during its first forward.
 
     def run(*args, **kwargs):
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             return compiled_model(*args, **kwargs)
 
     return run
