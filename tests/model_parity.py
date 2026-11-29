@@ -8,9 +8,11 @@ four parts, each in its own try/except so a failure is a RESULT row and not a cr
   grads    one fwd+bwd on the same batch with the same initial weights on the HPU, on the CPU in float64 (the reference)
            and on the CPU in float32. Per parameter rel_err = max|g - g64| / max(max|g64|, abs_floor), with abs_floor =
            1e-3 x the largest gradient max of the model (near-zero gradients, such as a bias before a normalization,
-           would otherwise dominate). A parameter fails when rel_err > max(1e-3, 10 x rel_err_cpu32) or is non-finite.
-  train    ``--steps`` Adam steps, fixed seed, same data order, on the HPU and on the CPU in float32. Fails when the HPU
-           curve has a NaN or ends above 1.5 x the CPU loss; ``final_within_5pct`` records the 5% criterion.
+           would otherwise dominate). A parameter fails when its gradient error exceeds max(1e-3, 10 x rel_err_cpu32)
+           or any of the three gradients is non-finite. The HPU and reference losses must also be finite.
+  train    ``--steps`` Adam steps, fixed seed, same data order, on the HPU and on the CPU in float32. Fails when either
+           loss curve contains a non-finite value or the HPU ends above 1.5 x the CPU loss. The ``final_within_5pct`` field
+           records the 5% criterion.
   compile  torch.compile(model, backend="hpu_backend", dynamic=False): one fwd+bwd against eager HPU (loss 1e-4
            relative, grads 1e-3). ``unavailable`` (not a failure) when the backend is not registered.
 All variants of a model start from one CPU build (same seed), converted to the target device and dtype, so the weights
@@ -251,9 +253,17 @@ def grad_failures(eh, e32):
     """Per-parameter thresholds max(GRAD_TOL, GRAD_CPU32_FACTOR x the CPU float32 error) and the failing parameters,
     worst first. A nan error fails, and so does a nan e32 (nan threshold). An inf e32 (a gradient missing or misshapen
     on CPU float32 too) does not make the threshold infinite, so a gradient missing on the HPU (inf) still fails."""
-    thr = {n: GRAD_TOL if e32.get(n, 0.0) == math.inf else max(GRAD_TOL, GRAD_CPU32_FACTOR * e32.get(n, 0.0))
-           for n in eh}
-    failed = sorted((n for n in eh if not eh[n] <= thr[n]), key=lambda n: -(eh[n] if eh[n] == eh[n] else math.inf))
+    thr = {}
+    for n in eh:
+        cpu_error = e32.get(n, 0.0)
+        if math.isnan(cpu_error):
+            thr[n] = math.nan
+        elif math.isinf(cpu_error):
+            thr[n] = GRAD_TOL
+        else:
+            thr[n] = max(GRAD_TOL, GRAD_CPU32_FACTOR * cpu_error)
+    failed = sorted((n for n in eh if not math.isfinite(eh[n]) or not eh[n] <= thr[n]),
+                    key=lambda n: -(eh[n] if eh[n] == eh[n] else math.inf))
     return thr, failed
 
 
@@ -270,7 +280,8 @@ def part_grads(name, ctx):
     eh, e32 = rel_errs(gh, g64, floor), rel_errs(g32, g64, floor)
     thr, failed = grad_failures(eh, e32)
     loss_err, loss_err32 = rel(lh, l64), rel(l32, l64)
-    loss_ok = loss_err <= max(GRAD_TOL, GRAD_CPU32_FACTOR * loss_err32)
+    loss_ok = (math.isfinite(loss_err) and math.isfinite(loss_err32)
+               and loss_err <= max(GRAD_TOL, GRAD_CPU32_FACTOR * loss_err32))
     worst = sorted(eh, key=lambda n: -(eh[n] if eh[n] == eh[n] else math.inf))[:5]
     return {"status": "ok" if not failed and loss_ok else "fail", "n_params": len(eh), "n_failed": len(failed),
             "abs_floor": floor, "dropout_modules_zeroed": n_drop,
@@ -307,14 +318,18 @@ def part_train(name, ctx):
     order = order[:ctx.steps]
     ch = curve(name, ctx, HPU, ctx.steps, order)
     cc = curve(name, ctx, CPU, ctx.steps, order)
-    bad = any(not math.isfinite(v) for v in ch)
+    hpu_bad = any(not math.isfinite(v) for v in ch)
+    cpu_bad = any(not math.isfinite(v) for v in cc)
+    finite_curves = not (hpu_bad or cpu_bad)
     fh, fc = ch[-1], cc[-1]
-    max_rel = max((abs(h - c) / max(abs(c), 1e-8) for h, c in zip(ch, cc)), default=0.0)
-    diverged = bad or fh > DIVERGE * fc + 1e-3
+    max_rel = math.nan
+    if finite_curves:
+        max_rel = max(abs(h - c) / max(abs(c), 1e-8) for h, c in zip(ch, cc))
+    diverged = not finite_curves or fh > DIVERGE * fc + 1e-3
     return {"status": "fail" if diverged else "ok", "steps": ctx.steps, "n_batches": ctx.nb,
-            "loss_hpu": [round(v, 6) for v in ch] if not bad else ch, "loss_cpu": [round(v, 6) for v in cc],
-            "max_rel_dloss": max_rel, "final_hpu": fh, "final_cpu": fc, "hpu_nan": bad,
-            "final_within_5pct": bool(not bad and fh <= WITHIN * fc + 1e-6)}
+            "loss_hpu": [round(v, 6) for v in ch] if not hpu_bad else ch, "loss_cpu": [round(v, 6) for v in cc],
+            "max_rel_dloss": max_rel, "final_hpu": fh, "final_cpu": fc, "hpu_nan": hpu_bad, "cpu_nonfinite": cpu_bad,
+            "final_within_5pct": finite_curves and fh <= WITHIN * fc + 1e-6}
 
 
 def hpu_backend_available():
