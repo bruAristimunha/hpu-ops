@@ -280,6 +280,7 @@ def _enable():
             # #121: Habana's compiled unfold/diagonal decompositions emit as_strided on dense
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
+            undo = chain([undo, habana_patch.patch_unfold_backward()])
             undo = chain([undo, habana_patch.patch_diagonal_backward()])
             undo = chain([undo, habana_patch.patch_seanet_backward()])
             undo = chain([undo, habana_patch.patch_channel_glu_decomposition()])
