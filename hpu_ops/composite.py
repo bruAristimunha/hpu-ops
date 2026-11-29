@@ -310,11 +310,13 @@ def _sdpa_softmax(scores):
 def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
               enable_gqa=False):
     """``scaled_dot_product_attention`` as matmul/softmax/matmul (torch's math decomposition),
-    with float32 attention math for 16-bit inputs and ATen's safe softmax for fully masked rows."""
+    with ATen's math precision setting for 16-bit inputs and safe softmax for fully masked rows."""
     if enable_gqa:
         key = key.repeat_interleave(query.size(-3) // key.size(-3), dim=-3)
         value = value.repeat_interleave(query.size(-3) // value.size(-3), dim=-3)
-    dtype = _opmath(query.dtype)
+    dtype = query.dtype
+    if dtype in REDUCED and not torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed():
+        dtype = torch.float32
     with torch.autocast(query.device.type, enabled=False):
         q, k, v = query.to(dtype), key.to(dtype), value.to(dtype)
         # As in ATen's math SDPA, scale both operands before their products can overflow or underflow.
@@ -327,21 +329,27 @@ def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         if attn_mask is not None:
             if attn_mask.dtype == torch.bool:
                 attn_mask = torch.zeros_like(attn_mask, dtype=dtype).masked_fill(~attn_mask, float("-inf"))
-            mask = attn_mask.to(dtype)
-            # Lazy add_ accepts an extra leading singleton. Match ATen's eager shape
-            # check before adding. Transformed tensors may carry extra vmap dimensions.
+            # Eager ATen adds into an existing score tensor. Its add_ checks the
+            # broadcast shape and casts the result to the original dtype. Tensor
+            # transforms use an out-of-place add that may promote or enlarge it.
             if (not torch.compiler.is_compiling() and not torch._C._dispatch_isTensorSubclassLike(scores)
-                    and not torch._C._dispatch_isTensorSubclassLike(mask)):
-                broadcast_shape = torch._C._infer_size(scores.shape, mask.shape)
+                    and not torch._C._dispatch_isTensorSubclassLike(attn_mask)):
+                broadcast_shape = torch._C._infer_size(scores.shape, attn_mask.shape)
                 if broadcast_shape != scores.shape:
                     raise RuntimeError(f"output with shape {list(scores.shape)} doesn't match the broadcast shape "
                                        f"{list(broadcast_shape)}")
-            scores = scores + mask
+                scores.add_(attn_mask)
+            else:
+                scores = scores + attn_mask
         weights = _sdpa_softmax(scores)
         if dropout_p:
             # Habana's lazy SDPA segfaults with dropout (TransformerEncoderLayer in train
             # mode); the math path drops on the softmax weights, as ATen does
             weights = F.dropout(weights, dropout_p, training=True)
+        if weights.device.type == "hpu" and weights.dtype != v.dtype:
+            # The bridge accepts some mixed matmuls that ATen rejects.
+            raise RuntimeError(f"expected the same dtype for attention weights and values, got "
+                               f"{weights.dtype} and {v.dtype}")
         return (weights @ v).to(query.dtype)
 
 
