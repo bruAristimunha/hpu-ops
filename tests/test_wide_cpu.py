@@ -258,3 +258,20 @@ def test_readable_offset_view_preserves_double_values_and_gradients():
                                    torch.autograd.grad(view.square().sum(), base)[0], rtol=0, atol=0)
     for source in (base, base[:7], base[1::2], base[1:1], None):
         assert wide.readable_offset_view(source) is source
+
+
+def test_readable_high_rank_offset_copy_uses_two_physical_dimensions():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class TrackClone(TorchDispatchMode):
+        def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+            if op == torch.ops.aten.clone.default:
+                cloned.append(tuple(args[0].shape))
+            return op(*args, **(kwargs or {}))
+
+    cloned = []
+    t = torch.arange(300, dtype=torch.float64)[5:261].reshape((2,) * 8)
+    with TrackClone():
+        got = wide.readable_offset_view(t)
+    assert cloned == [(2, 256)] and got.storage_offset() == 0
+    torch.testing.assert_close(got, t, rtol=0, atol=0)

@@ -110,7 +110,8 @@ def readable_offset_view(t):
     """Read a contiguous float64 view through a strided copy bounded by twice its size."""
     if t is None or not t.is_contiguous() or t.storage_offset() == 0 or t.numel() == 0:
         return t
-    return t.unsqueeze(0).expand(2, *t.shape).contiguous()[0]
+    # Flatten first so an eight-dimensional tensor never requires a ninth device dimension.
+    return t.view(1, -1).expand(2, -1).contiguous()[0].view_as(t)
 
 
 def _copy_offset_view(dst, src):
