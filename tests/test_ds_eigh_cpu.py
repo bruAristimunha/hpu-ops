@@ -194,3 +194,26 @@ def test_dynamic_batch_preserves_compiled_eigh(monkeypatch):
         for batch in (x, x[:2]):
             torch.testing.assert_close(run(batch), torch.ones_like(batch[..., 0]))
     assert "hpu_ops.eigh_card.default" in ops(nodes)
+
+
+@pytest.mark.parametrize("vectors", [True, False])
+def test_ds_eigh_flattens_multiple_batch_axes_before_refining(monkeypatch, vectors):
+    monkeypatch.setenv("HPU_OPS_EIGH_DS", "1")
+    batch = (2, 1, 2, 1, 2, 1)
+    roots = torch.arange(1, 1 + 3 * 8, dtype=torch.float64).reshape(*batch, 3)
+    x = torch.diag_embed(roots)
+    inputs = []
+    solve = eigh.Eigh.compute
+
+    def record(matrices, triangle, compute_v):
+        inputs.append(matrices.shape)
+        return solve(matrices, triangle, compute_v)
+
+    monkeypatch.setattr(eigh.Eigh, "compute", record)
+    w, v = eigh.eigh_card(x, "L", vectors)
+    assert inputs == [(8, 3, 3)]
+    torch.testing.assert_close(w, roots, rtol=0, atol=0)
+    if vectors:
+        torch.testing.assert_close((v * w.unsqueeze(-2)) @ v.mT, x, rtol=0, atol=0)
+    else:
+        assert v.shape == (0,)

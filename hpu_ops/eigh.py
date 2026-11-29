@@ -288,7 +288,7 @@ def _float32_seed(A):
     # Gaudi2 eager casts a contiguous float64 view at twice its storage offset. The broadcast
     # takes the strided read and bounds the conversion to twice the requested matrix.
     if A.is_contiguous() and A.storage_offset() != 0:
-        return A.unsqueeze(0).expand(2, *A.shape).float()[0]
+        return A.view(1, -1).expand(2, -1).float()[0].view_as(A)
     return A.float()
 
 
@@ -298,6 +298,11 @@ def _card_compute(A, UPLO, compute_v):
     from ._dispatch import count
 
     count("eigh_ds")
+    shape = A.shape
+    if A.ndim > 3:
+        # The compensated products add dimensions. A single batch dimension keeps the temporary
+        # tensors within the bridge's rank limit while preserving every independent eigenproblem.
+        A = A.reshape(-1, *shape[-2:])
     seed = _float32_seed(A) if A.device.type == "hpu" and not tpc.lazy_mode() else A.float()
     w, V = Eigh.compute(seed, UPLO, True)
     stored = seed if A.device.type == "hpu" else A
@@ -306,6 +311,9 @@ def _card_compute(A, UPLO, compute_v):
     w, V = ds_eigh.ds_refine_vectors(S, w, V)
     w, order = internal_sort(w, -1)
     V = V.gather(-1, order.unsqueeze(-2).expand_as(V)).to(A.dtype) if compute_v else A.new_empty(0)
+    if len(shape) > 3:
+        w = w.reshape(shape[:-1])
+        V = V.reshape(shape) if compute_v else V
     return w.to(A.dtype), V
 
 
