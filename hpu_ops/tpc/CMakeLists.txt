@@ -15,6 +15,7 @@ target_include_directories(linalg_tpc PRIVATE ${TPC_INCLUDE_DIR})
 # the 4 tri_solve variants share tri_solve_f32_gaudi2.c (-DUPPER, -DUNIT_DIAG).
 foreach(KERNEL
         gj_solve_f32_gaudi2 gj_inv_f32_gaudi2 jacobi_eigh_f32_gaudi2 jacobi_eigh_refine_f32_gaudi2
+        chol_info_f32_gaudi2
         jacobi_eigh_fused_f32_gaudi2
         tri_solve_lower_f32_gaudi2 tri_solve_upper_f32_gaudi2
         tri_solve_lower_unit_f32_gaudi2 tri_solve_upper_unit_f32_gaudi2

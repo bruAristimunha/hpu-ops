@@ -21,6 +21,8 @@ extern const char _binary___tri_solve_upper_unit_f32_gaudi2_o_start[];
 extern const char _binary___tri_solve_upper_unit_f32_gaudi2_o_end[];
 extern const char _binary___jacobi_eigh_refine_f32_gaudi2_o_start[];
 extern const char _binary___jacobi_eigh_refine_f32_gaudi2_o_end[];
+extern const char _binary___chol_info_f32_gaudi2_o_start[];
+extern const char _binary___chol_info_f32_gaudi2_o_end[];
 extern const char _binary___jacobi_eigh_fused_f32_gaudi2_o_start[];
 extern const char _binary___jacobi_eigh_fused_f32_gaudi2_o_end[];
 extern const char _binary___gj_large2_f32_gaudi2_o_start[];
@@ -143,6 +145,7 @@ const char* kSolve = "gj_solve_f32_gaudi2";
 const char* kInv = "gj_inv_f32_gaudi2";  // the same source with -DIDENTITY_B: A alone, B is the identity
 const char* kEigh = "jacobi_eigh_f32_gaudi2";
 const char* kEighRefine = "jacobi_eigh_refine_f32_gaudi2";
+const char* kCholesky = "chol_info_f32_gaudi2";
 const char* kEighFused = "jacobi_eigh_fused_f32_gaudi2";
 const char* kBig = "jacobi_big_f32_gaudi2";
 const char* kBigRefine = "jacobi_big_refine_f32_gaudi2";
@@ -248,6 +251,28 @@ tpc_lib_api::GlueCodeReturn copy_elf(tpc_lib_api::HabanaKernelInstantiation* out
     out->kernel.elfSize = isa;
     memcpy(out->kernel.kernelElf, start, isa);
     return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn chol_info_defs(tpc_lib_api::HabanaKernelParams* in, tpc_lib_api::HabanaKernelInstantiation* out)
+{
+    using namespace tpc_lib_api;
+    if (in->inputTensorNr != 1) { in->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (in->outputTensorNr != 2) { in->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    if (!rank3(in, 1)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const auto& geom = in->inputTensors[0].geometry;
+    const auto n = geom.maxSizes[0], batch = geom.maxSizes[2];
+    if (geom.dataType != DATA_F32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+    if (!n || n > 64 || geom.maxSizes[1] != n || !batch) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out->indexSpaceRank = 1;
+    out->indexSpaceGeometry[0] = batch;
+    auto& a = out->inputTensorAccessPattern[0];
+    auto& l = out->outputTensorAccessPattern[0];
+    auto& info = out->outputTensorAccessPattern[1];
+    base_pattern(a); full_dim(a, 0, n); full_dim(a, 1, n); batch_dim(a, 2);
+    base_pattern(l); full_dim(l, 0, n); full_dim(l, 1, n); batch_dim(l, 2);
+    base_pattern(info); full_dim(info, 0, 1); batch_dim(info, 1);
+    return copy_elf(out, _binary___chol_info_f32_gaudi2_o_start, _binary___chol_info_f32_gaudi2_o_end);
 }
 
 tpc_lib_api::GlueCodeReturn solve_defs(tpc_lib_api::HabanaKernelParams* in, tpc_lib_api::HabanaKernelInstantiation* out,
@@ -1274,7 +1299,7 @@ extern "C" {
 tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId deviceId, uint32_t* kernelCount,
                                            tpc_lib_api::GuidInfo* guids)
 {
-    const uint32_t count = deviceId == tpc_lib_api::DEVICE_ID_GAUDI2 ? 39 : 0;
+    const uint32_t count = deviceId == tpc_lib_api::DEVICE_ID_GAUDI2 ? 40 : 0;
     if (guids != nullptr && count)
     {
         strcpy(guids[0].name, kSolve);
@@ -1315,6 +1340,7 @@ tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId deviceId, uint3
         strcpy(guids[35].name, kCQrR);
         strcpy(guids[36].name, kCEigBig);
         strcpy(guids[37].name, kCEigvalsBig);
+        strcpy(guids[39].name, kCholesky);
         strcpy(guids[38].name, kEighFused);
     }
     if (kernelCount != nullptr)
@@ -1339,6 +1365,7 @@ tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(tpc_lib_api::HabanaKernelParams
     {
         return eigh_defs(params, instance, EighPass::initial);
     }
+    if (strcmp(params->guid.name, kCholesky) == 0) return chol_info_defs(params, instance);
     if (strcmp(params->guid.name, kEighFused) == 0)
     {
         return eigh_defs(params, instance, EighPass::fused);
