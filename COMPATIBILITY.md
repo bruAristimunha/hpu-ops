@@ -10,7 +10,7 @@ no model code changes. Counts are the Braindecode zoo (104 models) unless said o
 | mode | proven | remaining |
 |---|---|---|
 | eager | 104/104 | — |
-| compiled (`hpu_backend`, static) | 104/104 (EpiNT inference under `no_grad`, not `inference_mode`) | — |
+| compiled (`hpu_backend`, static) | 104/104 completed across the original census and targeted reruns. EpiNT inference used `no_grad`. | Dynamo reached its cache limit in the shared census process. The count includes eager execution. A fresh-process BrainTokenizer run failed during compiled training. [Census protocol](INVENTORY.md) |
 | lazy | 99/104 stock recount; 103/104 with segmented; every model passes some lazy route | NeuroPose fails only in the batched census (passes isolated) |
 | spd zoo (13/21 timed in original census) | Static compilation was fastest for SPDResNet and CorNet in the census. On synthetic GraphCSPNet inputs at batch 32, a later run measured 116.5 ms/step compiled and 130.9 ms/step lazy, with four Dynamo graph breaks in the compiled run. [GraphCSPNet measurements](https://github.com/bruAristimunha/hpu-ops/issues/83#issuecomment-7205699780) | TensorCSPNet was slower compiled in the original census. |
 
