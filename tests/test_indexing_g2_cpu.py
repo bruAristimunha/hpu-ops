@@ -350,6 +350,25 @@ def test_aot_functional_tensor_tracing_zero_cache_and_strict_clean(dynamic):
     assert not (node_ops & {"aten.index.Tensor", "aten.ge.Tensor", "aten.lt.Tensor", "aten.all.default"})
 
 
+def test_direct_index_select_captures_in_one_full_graph():
+    ids = torch.tensor([2, 0, 2])
+    x = torch.arange(48, dtype=torch.float32).reshape(2, 4, 6).requires_grad_()
+
+    def select(t, index):
+        return indexing.index_select_flat(t, [None, index, index]).sin()
+
+    torch._dynamo.reset()
+    try:
+        result = torch.compile(select, backend="aot_eager", fullgraph=True)(x, ids)
+        expected = x[:, ids, ids].sin()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        actual_grad, = torch.autograd.grad(result.sum(), x)
+        expected_grad, = torch.autograd.grad(expected.sum(), x)
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+    finally:
+        torch._dynamo.reset()
+
+
 def test_dispatch_tracing_predicates():
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch._subclasses.functional_tensor import (
