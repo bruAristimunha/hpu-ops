@@ -143,6 +143,12 @@ off the mode stack wherever it is (a mode entered inside the block and left on s
 models and the braindecode zoo under strict mode is in `INVENTORY.md` (`tests/strict_sweep.py`,
 `tests/strict_inventory.py`).
 
+### Correctly rounded BF16 and FP16 division
+
+Set `HPU_OPS_PRECISE_DIVISION=1` and call `hpu_ops.enable()` before the first HPU operation. On bridge 1.21.4 the option gives `a / b` and `torch.div(a, b)` correctly rounded forward results for two matching reduced-precision HPU tensors. Gaudi2 supports BF16 and FP16 in eager, compiled and lazy mode. First-generation Gaudi supports BF16 in lazy mode. The TPC kernel uses integer significands and rounds once, including signed zeros and subnormal results. The Gaudi2 compiler caches a concrete recipe for each input shape in dynamic partitions containing the kernel. Tensor dimensions and output element counts use the kernel's signed 32-bit range.
+
+PyTorch supplies the native division backward. Gaudi2 FP16 multiplication in the denominator gradient can flush a subnormal result to zero. In a 262,144-element check, both intermediate divisions matched CPU throughout and native multiplication accounted for all 107 differing gradients. In a resident Gaudi2 eager BF16 row-broadcast check with 1,048,576 elements, the median forward times were 0.065 ms for the kernel and 0.055 ms for native division. These measurements used six alternating windows of 60 calls. Run `python repro/reduced_division.py` with the option enabled to check the forward words on your card. The Gaudi image provides the compiler for the small binding built on first enable. `hpu_ops/tpc/build_division.sh` rebuilds the packaged kernel library.
+
 ## What it fixes
 
 Only HPU tensors are rewritten; other devices run the original ops. The rewrites sit in PyTorch's dispatcher, in one of two ways:

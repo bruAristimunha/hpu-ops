@@ -275,8 +275,10 @@ def _enable():
         # Read this before install_sdpa fills the same dispatch key with its math fallback.
         vendor_fused_attention = _attention_fused()
         habana_patch.patch_recipe_compiler()  # #63: dynamic-compile KeyError in Habana's backend
-        undo = _install("hpu")
+        from . import division
+        undo = division.install()
         try:
+            undo = chain([undo, _install("hpu")])
             # #121: Habana's compiled unfold/diagonal decompositions emit as_strided on dense
             # Synapse buffers using PyTorch's pre-materialization strides/offset.
             undo = chain([undo, habana_patch.patch_as_strided_decompositions()])
