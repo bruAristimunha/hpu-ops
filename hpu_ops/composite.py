@@ -460,88 +460,106 @@ def install_unique(device_type):
     return chain(undos)
 
 
+def _matrix_opmath(op, first, *others, **kwargs):
+    dtype = _opmath(first.dtype)
+    with torch.autocast(first.device.type, enabled=False):
+        return op(first.to(dtype), *(t.to(dtype) for t in others), **kwargs).to(first.dtype)
+
+
+_HALF_MIN_FLOAT32 = 2.0**-150  # halfway between zero and the smallest float32 subnormal
+
+
+def _reduced_addmm(op, bias, left, right, beta=1, alpha=1):
+    if (bias.dtype in REDUCED and isinstance(beta, float) and 0 < abs(beta) <= _HALF_MIN_FLOAT32
+            and left.ndim in (2, 3) and left.shape[-1] == 0):
+        # With an empty contraction, reduced ATen scales even a nonfinite bias
+        # when beta is nonzero. A float32 GEMM can round beta to zero and skip it.
+        bias, beta = bias * beta, 1
+    # A nonzero alpha that rounds to float32 zero still multiplies the product in
+    # reduced ATen, including 0 * inf. FP32 GEMM may return only the bias instead.
+    if (isinstance(alpha, float) and 0 < abs(alpha) <= _HALF_MIN_FLOAT32
+            and bias.dtype in REDUCED and not isinstance(beta, complex)):
+        with torch.autocast(bias.device.type, enabled=False):
+            wide_bias = bias.float()
+            ignore_bias = abs(beta) <= _HALF_MIN_FLOAT32
+            # Keep one gradient path to the bias. An additional zero derivative
+            # from the neutral GEMM would turn an infinite incoming gradient into NaN.
+            neutral_bias = wide_bias if ignore_bias else wide_bias.detach()
+            product = op(neutral_bias, left.float(), right.float(), beta=0) * alpha
+            if ignore_bias:
+                return product.to(bias.dtype)
+            return (wide_bias * beta + product).to(bias.dtype)
+    return _matrix_opmath(op, bias, left, right, beta=beta, alpha=alpha)
+
+
 def addmm_reduced(input, mat1, mat2, beta=1, alpha=1):
-    """``addmm``/``baddbmm`` in float32 for 16-bit inputs: Habana's kernel rounds the matmul
-    to 16 bits before the ``beta * input`` add (2.9e-3 relative error even at beta=alpha=1,
-    3.3e-3 at Muon's Newton-Schulz coefficients, amplified over the 5 NS steps to 4e-2);
-    ATen accumulates and adds in float32 and rounds once, which this reproduces."""
-    dtype = _opmath(input.dtype)
-    with torch.autocast(input.device.type, enabled=False):
-        out = input.to(dtype) * beta + (mat1.to(dtype) @ mat2.to(dtype)) * alpha
-    return out.to(input.dtype)
+    """Compute addmm or batched addmm in float32 for 16-bit inputs, rounding once after the add."""
+    op = aten.baddbmm.default if mat1.ndim == 3 else aten.addmm.default
+    return _reduced_addmm(op, input, mat1, mat2, beta=beta, alpha=alpha)
+
+
+def mm_reduced(mat1, mat2):
+    """Compute a matrix or batched matrix product in float32 for 16-bit inputs, rounding once."""
+    return _matrix_opmath(torch.matmul, mat1, mat2)
 
 
 def _addmm_takes(input, mat1, mat2, beta=1, alpha=1):
     return (input.dtype in REDUCED and mat1.dtype == input.dtype and mat2.dtype == input.dtype
-            and beta != 0)
-
-
-def install_addmm(device_type):
-    """``addmm`` and ``baddbmm`` on ``device_type`` through ``addmm_reduced`` for 16-bit inputs
-    with ``beta != 0`` (see above); ``beta == 0`` and full-precision calls keep the native
-    kernel. Registered at the autograd and backend keys; AOT decomposes through the autograd kernel, so compiled
-    graphs decompose the same way. Returns an undo."""
-    undos = []
-    for op, out_op in ((aten.addmm.default, aten.addmm.out), (aten.baddbmm.default, aten.baddbmm.out)):
-        def backend(input, mat1, mat2, beta=1, alpha=1, _out_op=out_op):
-            if _addmm_takes(input, mat1, mat2, beta, alpha):
-                count("addmm")
-                return addmm_reduced(input, mat1, mat2, beta, alpha)
-            out = torch.empty(torch.broadcast_shapes(input.shape, (mat1 @ mat2).shape),
-                              dtype=input.dtype, device=input.device)
-            with torch._C._AutoDispatchBelowADInplaceOrView():
-                return _out_op(input, mat1, mat2, beta=beta, alpha=alpha, out=out)
-
-        # No traced (CompositeImplicitAutograd) kernel: addmm has no C++ kernel there, so a
-        # Python kernel at that key redispatches into itself under AOT (compiled segfault
-        # on card). AOT already decomposes through the Autograd kernel below; a declined
-        # call there falls through to ATen's own Autograd kernel, which exists for addmm.
-        undos += [
-            register_kernels(device_type, [
-                (op, "Autograd{}", _kernel(op, "addmm", addmm_reduced, _addmm_takes,
-                                           DispatchKey.Autograd))]),
-            override_kernels(device_type, [(op, backend)]),
-        ]
-    return chain(undos)
-
-
-def mm_reduced(mat1, mat2):
-    """``mm``/``bmm`` in float32 for 16-bit inputs: Habana's kernel accumulates in
-    16 bits (Muon NS5 gram products drift 0.7-1.9% over the 5 iterations, #114);
-    ATen accumulates in float32 and rounds once, which this reproduces."""
-    dtype = _opmath(mat1.dtype)
-    with torch.autocast(mat1.device.type, enabled=False):
-        return (mat1.to(dtype) @ mat2.to(dtype)).to(mat1.dtype)
+            and beta != 0 and alpha != 0)
 
 
 def _mm_takes(mat1, mat2):
     return mat1.dtype in REDUCED and mat2.dtype == mat1.dtype
 
 
-def install_mm(device_type):
-    """``mm`` and ``bmm`` on ``device_type`` through ``mm_reduced`` for 16-bit inputs;
-    full-precision calls keep the native kernel. Registered at the autograd and backend
-    keys like ``install_addmm`` (no traced kernel: AOT decomposes through the autograd
-    kernel). Returns an undo."""
-    undos = []
-    for op, out_op in ((aten.mm.default, aten.mm.out), (aten.bmm.default, aten.bmm.out)):
-        def backend(mat1, mat2, _out_op=out_op):
-            if _mm_takes(mat1, mat2):
-                count("mm")
-                return mm_reduced(mat1, mat2)
-            shape = ((mat1.shape[0], mat2.shape[1]) if mat1.dim() == 2
-                     else (mat1.shape[0], mat1.shape[1], mat2.shape[2]))
-            out = torch.empty(shape, dtype=mat1.dtype, device=mat1.device)
+def _baddbmm_backend(fallback):
+    def backend(bias, left, right, beta=1, alpha=1):
+        dtype = bias.dtype
+        if (torch.is_inference_mode_enabled() and dtype == left.dtype == right.dtype
+                and (dtype == torch.float32 or (dtype in REDUCED and abs(beta) > _HALF_MIN_FLOAT32 and abs(alpha) > _HALF_MIN_FLOAT32))
+                and bias.layout == left.layout == right.layout == torch.strided
+                and bias.device == left.device == right.device and bias.ndim == left.ndim == right.ndim == 3
+                and bias.shape[:2] == left.shape[:2] and right.shape == (left.size(0), left.size(2), bias.size(2))):
+            # With a full bias the output shape is known. The structured kernel would copy
+            # the bias into the result before the device's out kernel reads it again.
+            if dtype in REDUCED:
+                count("addmm")
+                bias, left, right = bias.float(), left.float(), right.float()
             with torch._C._AutoDispatchBelowADInplaceOrView():
-                return _out_op(mat1, mat2, out=out)
+                out = torch.empty_like(bias, memory_format=torch.contiguous_format)
+                return aten.baddbmm.out(bias, left, right, beta=beta, alpha=alpha, out=out).to(dtype)
+        return fallback(bias, left, right, beta=beta, alpha=alpha)
 
-        undos += [
-            register_kernels(device_type, [
-                (op, "Autograd{}", _kernel(op, "mm", mm_reduced, _mm_takes,
-                                           DispatchKey.Autograd))]),
-            override_kernels(device_type, [(op, backend)]),
-        ]
-    return chain(undos)
+    return backend
+
+
+def _install_matrix_op(device_type, op, name, takes):
+    compute = _reduced_addmm if name == "addmm" else _matrix_opmath
+
+    def reduced(*tensors, **kwargs):
+        return compute(op, *tensors, **kwargs)
+
+    # The structured backend validates the inputs and sizes the output before calling the device's .out kernel.
+    backend = _kernel(op, name, reduced, takes, DispatchKey.CompositeExplicitAutogradNonFunctional)
+    if op is aten.baddbmm.default:
+        backend = _baddbmm_backend(backend)
+    # AOT decomposes through Autograd. A traced addmm kernel would redispatch into itself (#112).
+    return chain([
+        register_kernels(device_type, [(op, "Autograd{}", _kernel(op, name, reduced, takes, DispatchKey.Autograd))]),
+        override_kernels(device_type, [(op, backend)]),
+    ])
+
+
+def install_addmm(device_type):
+    """Accumulate 16-bit addmm and baddbmm in float32 when both coefficients are nonzero."""
+    return chain([_install_matrix_op(device_type, op, "addmm", _addmm_takes)
+                  for op in (aten.addmm.default, aten.baddbmm.default)])
+
+
+def install_mm(device_type):
+    """Accumulate 16-bit mm and bmm in float32 using the requested operation's shape rules."""
+    return chain([_install_matrix_op(device_type, op, "mm", _mm_takes)
+                  for op in (aten.mm.default, aten.bmm.default)])
 
 
 def one_hot(input, num_classes=-1):
