@@ -41,14 +41,13 @@ def recipe(backward, axes, active=True):
 
 
 @pytest.mark.parametrize("backward", [False, True])
-@pytest.mark.parametrize("axes", [[-1], [1], [-2, -1], [0, 2], [0], []])
+@pytest.mark.parametrize("axes", [[-1], [1], [-2, -1], [0, 2], [0], [-3], [0, 1], [0, 1, 2], []])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_preserves_values_in_forward_and_backward_recipes(backward, axes, dtype):
     module, shape = recipe(backward, axes)
     x = torch.randn(shape, dtype=dtype)
     expected = RecordValues(module).run(x)
-    needs_fix = any(axis % 3 in (1, 2) for axis in axes)
-    assert rewrite_interpolated_flips(module, propagate, "cpu") == int(needs_fix)
+    assert rewrite_interpolated_flips(module, propagate, "cpu") == int(bool(axes))
     torch.testing.assert_close(module(x), expected, rtol=0, atol=0)
     assert rewrite_interpolated_flips(module, propagate, "cpu") == 0
 
