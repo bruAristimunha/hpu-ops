@@ -327,3 +327,50 @@ def test_compiled_float64_tangents_use_the_runtime_storage_offset():
         undo()
         undo()
     assert compilers.hpu_compiler_inner is compile_inner
+
+
+def test_compiled_bf16_tanh_gelu_uses_float32_for_output_and_gradient(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-3")
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
+    table = {}
+    undo = habana_patch.patch_bf16_tanh_gelu(table, device_type="cpu")
+    nodes = []
+    x = torch.linspace(-6.0, 6.0, 4097).bfloat16().requires_grad_()
+    g = torch.linspace(-1.5, 2.0, x.numel()).bfloat16()
+    fn = torch.nn.GELU(approximate="tanh")
+    expected = fn(x)
+    deriv = torch.autograd.grad(expected, x, g)[0]
+    try:
+        out = _compile_with_table(fn, table, nodes)(x)
+        grad = torch.autograd.grad(out, x, g)[0]
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        torch.testing.assert_close(grad, deriv, atol=0, rtol=0)
+        for op in (torch.ops.aten.gelu.default, torch.ops.aten.gelu_backward.default):
+            seen = [node for node in nodes if node.target == op]
+            assert seen and all(node.meta["val"].dtype == torch.float32 for node in seen)
+    finally:
+        undo()
+        torch._dynamo.reset()
+    assert table == {}
+
+
+def test_compiled_bf16_tanh_gelu_scope_and_ownership(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-3")
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
+    table = {}
+    undo = habana_patch.patch_bf16_tanh_gelu(table, device_type="cpu")
+    op = torch.ops.aten.gelu.default
+    bwd = torch.ops.aten.gelu_backward.default
+    x = torch.randn(3, 5).bfloat16()
+    for value, approx in [(x, "none"), (x.float(), "tanh"), (x.half(), "tanh"), (x.to("meta"), "tanh")]:
+        assert table[op](value, approximate=approx) is NotImplemented
+        assert table[bwd](value, value, approximate=approx) is NotImplemented
+    assert table[bwd](x.float(), x, approximate="tanh") is NotImplemented
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: False)
+    assert table[op](x, approximate="tanh") is NotImplemented
+    foreign = table[op] = lambda value, **kwargs: value
+    undo()
+    undo()
+    assert table == {op: foreign}
+    habana_patch.patch_bf16_tanh_gelu(table, device_type="cpu")()
+    assert table == {op: foreign}
