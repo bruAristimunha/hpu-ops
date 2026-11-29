@@ -856,14 +856,13 @@ class Cholesky(torch.autograd.Function):
         # reach the backend through ATen's autograd kernel with tracked tensors, and .out
         # forbids those. The .out overload is not overridden here, so it reaches ATen.
         with torch._C._AutoDispatchBelowADInplaceOrView(), torch.autocast(A.device.type, enabled=False):
-            if A.dim() == 3 and A.shape[0] == A.shape[-1]:
-                A = A.unsqueeze(1)
-                out = torch.empty_like(A)
-                aten.linalg_cholesky.out(A, upper=upper, out=out)
-                return out.squeeze(1)
-            out = torch.empty_like(A)
-            aten.linalg_cholesky.out(A, upper=upper, out=out)
-            return out
+            insert_batch = A.dim() == 3 and A.shape[0] == A.shape[-1]
+            matrix = A.unsqueeze(1) if insert_batch else A
+            # ATen's functional Cholesky returns column-major matrices, including in its Meta kernel.
+            # AOT uses these strides for subsequent operations on the saved factor.
+            out = torch.empty_like(matrix.mT, memory_format=torch.contiguous_format).mT
+            aten.linalg_cholesky.out(matrix, upper=upper, out=out)
+            return out.squeeze(1) if insert_batch else out
 
     @staticmethod
     def forward(ctx, A, upper=False):

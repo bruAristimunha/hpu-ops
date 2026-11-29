@@ -130,6 +130,18 @@ def test_cholesky_batch_equals_dim_matches_torch(n, upper):
     compare(f, linalg.install_cholesky, A, name="cholesky")
 
 
+@pytest.mark.parametrize("batch", [(), (3,), (1, 2)])
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_factor_has_native_column_major_strides(batch, upper):
+    a = spd(*batch, n=3, dtype=torch.float32)
+    for matrix in (a, a.mT):
+        reference = torch.linalg.cholesky(matrix, upper=upper)
+        with cpu_as_hpu(linalg.install_cholesky):
+            factor = torch.linalg.cholesky(matrix, upper=upper)
+        torch.testing.assert_close(factor, reference, check_stride=True)
+        assert factor.storage_offset() == 0
+
+
 def test_cholesky_compiled_batch_equals_dim_matches_torch():
     torch.manual_seed(0)
     A = spd(22, n=22, dtype=torch.float32)
