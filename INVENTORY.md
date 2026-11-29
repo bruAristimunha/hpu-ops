@@ -14,6 +14,12 @@ segmented lazy. Final totals: eager 104/104, compiled 104/104, lazy 99/104 in th
 (103/104 with the segmented pass; NeuroPose, the fifth stock failure, passes isolated, so every
 model has a passing lazy route). Causes and fixes: `COMPATIBILITY.md`.
 
+The compiled count records completed runs. In the shared Braindecode process, Dynamo reached its
+cache limit for the common model call after the fourth model. The per-op strict checks also ran
+under Dynamo's eager stance, so the timed steps could include compilation. The table alone cannot
+establish compiled coverage or steady-state speed. In a later fresh-process run, BrainTokenizer
+passed the instrumented steps and failed during the timed compiled training steps (`synStatus 26`).
+
 - Models: the 21 `spd_diag.models.MODELS` (BNCI2014_001, 22 channels, real batch of 32, cross-entropy) and the
   braindecode models of `braindecode.models.util.models_mandatory_parameters` (104 census rows, braindecode-kernels'
   `patch_braindecode()`, random batch of 32 at each model's test signal parameters, mean-square loss). braindecode is

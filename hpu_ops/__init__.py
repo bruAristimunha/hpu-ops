@@ -384,9 +384,9 @@ def compile(model, example_input, device="hpu", dynamic=False):
         materialize(model, example_input)
     model = model.to(device)
     if dynamic:
-        warnings.warn("hpu_ops.compile: dynamic=True hits Habana's recipe bug with dynamic "
-                      "shapes (KeyError: 'output_strides', #63); dynamic=False is the "
-                      "supported path", stacklevel=2)
+        warnings.warn("hpu_ops.compile: on Habana bridge 1.21.4, changing the batch size "
+                      "under dynamic=True can produce incorrect Conv2d values or fail during "
+                      "backward (#42). Use dynamic=False for those workloads.", stacklevel=2)
     torch._dynamo.reset()  # global: other compiled models in the process recompile on next call
     return torch.compile(model, backend="hpu_backend", dynamic=dynamic)
 
