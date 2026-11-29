@@ -775,6 +775,78 @@ def test_sdpa_math_gqa_and_declines():
     assert torch.isfinite(dropped).all()
 
 
+@pytest.mark.parametrize("boolean", [False, True])
+def test_sdpa_math_fully_masked_rows_have_zero_values_and_gradients(boolean):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    torch.manual_seed(9)
+    tensors = [torch.randn(2, 3, 4, requires_grad=True) for _ in range(3)]
+    keep = torch.tensor([[False, False, False], [True, False, True], [True, True, True]])
+    mask = keep if boolean else torch.zeros_like(keep, dtype=torch.float).masked_fill(~keep, -torch.inf)
+    with sdpa_kernel(SDPBackend.MATH):
+        want = F.scaled_dot_product_attention(*tensors, attn_mask=mask)
+        grads = torch.autograd.grad(want.sum(), tensors)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        out = F.scaled_dot_product_attention(*tensors, attn_mask=mask)
+        got_grads = torch.autograd.grad(out.sum(), tensors)
+        assert calls["sdpa"] == 1
+    torch.testing.assert_close(out, want)
+    torch.testing.assert_close(got_grads, grads)
+    assert not out[:, 0].any() and not got_grads[0][:, 0].any()
+
+
+def test_sdpa_math_boolean_mask_preserves_nan_scores():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.ones(1, 1, 2, 3)
+    k = q.clone()
+    k[..., 0, 0] = torch.nan
+    mask = torch.tensor([[False, True], [False, False]])
+    with sdpa_kernel(SDPBackend.MATH):
+        want = F.scaled_dot_product_attention(q, k, q, attn_mask=mask)
+    with cpu_as_hpu(composite.install_sdpa):
+        out = F.scaled_dot_product_attention(q, k, q, attn_mask=mask)
+    torch.testing.assert_close(out, want, equal_nan=True)
+
+
+@pytest.mark.parametrize("context", [torch.no_grad, torch.inference_mode])
+def test_sdpa_math_respects_dropout_outside_grad_mode(context):
+    x = torch.ones(2, 3, 4)
+    with context(), cpu_as_hpu(composite.install_sdpa):
+        out = F.scaled_dot_product_attention(x, x, x, dropout_p=1.0)
+    torch.testing.assert_close(out, torch.zeros_like(x))
+
+
+@pytest.mark.parametrize("heads,gqa", [((None, None, None), False), ((None, 2, 2), False),
+                                      ((1, 3, 3), False), ((4, 2, 1), True), ((4, 2, 4), True)])
+def test_sdpa_math_head_shapes(heads, gqa):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    torch.manual_seed(5)
+    tensors = [torch.randn(*(() if h is None else (1, h)), n, d, requires_grad=True)
+               for h, n, d in zip(heads, (3, 5, 5), (4, 4, 6))]
+    with sdpa_kernel(SDPBackend.MATH):
+        want = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+        grads = torch.autograd.grad(want.sum(), tensors)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        out = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+        got_grads = torch.autograd.grad(out.sum(), tensors)
+        assert calls["sdpa"] == 1
+    torch.testing.assert_close(out, want)
+    torch.testing.assert_close(got_grads, grads)
+
+
+def test_sdpa_math_invalid_dtypes_keep_native_errors():
+    x = torch.randn(2, 3, 4)
+    mask = torch.ones(3, 3, dtype=torch.float64)
+    with cpu_as_hpu(composite.install_sdpa) as calls:
+        with pytest.raises(RuntimeError, match="same dtype"):
+            F.scaled_dot_product_attention(x, x.bfloat16(), x)
+        with pytest.raises(RuntimeError, match="mask dtype"):
+            F.scaled_dot_product_attention(x, x, x, attn_mask=mask)
+        assert not calls["sdpa"]
+
+
 def test_addmm_reduced_matches_aten_and_declines():
     torch.manual_seed(0)
     inp = torch.randn(16, 16, dtype=torch.bfloat16)
