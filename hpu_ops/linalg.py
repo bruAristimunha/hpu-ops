@@ -1072,6 +1072,12 @@ class _InvSolve(torch.autograd.Function):
         return gA, gB.sum_to_size(ctx.B_shape), None, None
 
 
+def _check_solve_info(info, is_matrix):
+    # ATen reads the device status inside _linalg_check_errors, below the per-op watch.
+    with _strict.host_read("torch.linalg.solve_ex", info):
+        aten._linalg_check_errors(info, "torch.linalg.solve_ex", is_matrix=is_matrix)
+
+
 @_function
 class SolveEx(torch.autograd.Function):
     """``aten._linalg_solve_ex`` from the masked LU, with torch's backward (``linalg_solve_backward``) over the
@@ -1106,12 +1112,12 @@ class SolveEx(torch.autograd.Function):
             LU, pivots = _unused_factors(A)
             info = _gj_info(S, A.shape[:-2])
             if check_errors:
-                torch.ops.aten._linalg_check_errors(info, "torch.linalg.solve_ex", is_matrix=A.dim() == 2)
+                _check_solve_info(info, A.dim() == 2)
         else:
             LU, pivots = lu(A)
             info = lu_info(LU)
             if check_errors:
-                torch.ops.aten._linalg_check_errors(info, "torch.linalg.solve_ex", is_matrix=A.dim() == 2)
+                _check_solve_info(info, A.dim() == 2)
             result = lu_solve(LU, pivots, rhs, left)
         X = result.squeeze(-1) if vector else result
         # Match aten._linalg_solve_ex's Meta/FakeTensor output strides so torch.compile(..., backend="hpu_backend")
