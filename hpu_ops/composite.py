@@ -260,38 +260,46 @@ def install_roll(device_type):
 def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
               enable_gqa=False):
     """``scaled_dot_product_attention`` as matmul/softmax/matmul (torch's math decomposition),
-    with float32 attention math for 16-bit inputs. Fully masked rows give NaN, as on the CPU."""
-    if enable_gqa or key.shape[-3] != query.shape[-3]:
-        group = query.shape[-3] // key.shape[-3]
-        key = key.repeat_interleave(group, dim=-3)
-        value = value.repeat_interleave(group, dim=-3)
+    with float32 attention math for 16-bit inputs and ATen's safe softmax for fully masked rows."""
+    if enable_gqa:
+        key = key.repeat_interleave(query.size(-3) // key.size(-3), dim=-3)
+        value = value.repeat_interleave(query.size(-3) // value.size(-3), dim=-3)
     dtype = _opmath(query.dtype)
     with torch.autocast(query.device.type, enabled=False):
         q, k, v = query.to(dtype), key.to(dtype), value.to(dtype)
         scores = q @ k.transpose(-2, -1) * (scale if scale is not None else query.shape[-1] ** -0.5)
         if is_causal:
-            causal = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
-                                device=query.device).triu(1)
-            scores = scores.masked_fill(causal, float("-inf"))
+            attn_mask = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
+                                   device=query.device).tril()
         if attn_mask is not None:
             if attn_mask.dtype == torch.bool:
-                scores = scores.masked_fill(~attn_mask, float("-inf"))
-            else:
-                scores = scores + attn_mask.to(dtype)
-        weights = scores.softmax(-1)
+                attn_mask = torch.zeros_like(attn_mask, dtype=dtype).masked_fill(~attn_mask, float("-inf"))
+            scores = scores + attn_mask.to(dtype)
+        weights = aten._safe_softmax.default(scores, -1)
         if dropout_p:
             # Habana's lazy SDPA segfaults with dropout (TransformerEncoderLayer in train
             # mode); the math path drops on the softmax weights, as ATen does
-            weights = F.dropout(weights, dropout_p, training=torch.is_grad_enabled())
+            weights = F.dropout(weights, dropout_p, training=True)
         return (weights @ v).to(query.dtype)
 
 
 def _sdpa_takes(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
                 enable_gqa=False):
-    # head-mismatch errors keep the native kernel (and its semantics)
-    heads_ok = query.shape[-3] % key.shape[-3] == 0 and (enable_gqa or query.shape[-3] == key.shape[-3])
-    return (query.is_floating_point() and query.dim() >= 2 and heads_ok
-            and (attn_mask is None or attn_mask.dtype == torch.bool or attn_mask.is_floating_point()))
+    tensors = (query, key, value)
+    if (not query.is_floating_point() or any(t.dim() < 2 or t.dtype != query.dtype
+                                              or t.device != query.device for t in tensors)
+            or query.size(-1) == 0):
+        return False
+    if attn_mask is not None and (attn_mask.device != query.device
+                                  or attn_mask.dtype not in (torch.bool, torch.float32, query.dtype) or is_causal):
+        return False
+    if enable_gqa:
+        if any(t.dim() < 3 for t in tensors):
+            return False
+        return all(t.size(-3) > 0 and query.size(-3) % t.size(-3) == 0 for t in (key, value))
+    # Ordinary attention broadcasts head dimensions, including a missing head axis on rank-2 tensors.
+    heads = [t.size(-3) for t in tensors if t.dim() > 2 and t.size(-3) != 1]
+    return all(h == heads[0] for h in heads[1:])
 
 
 def install_sdpa(device_type):
@@ -301,11 +309,9 @@ def install_sdpa(device_type):
     layouts). Registrations only fill keys Habana left empty, so a working fused kernel -
     and every call this declines (head errors) - keeps the native path. Returns an undo."""
     op = aten.scaled_dot_product_attention.default
-    return register_kernels(device_type, [
-        (op, "Autograd{}", _kernel(op, "sdpa", sdpa_math, _sdpa_takes, DispatchKey.Autograd)),
-        (op, "{}", _kernel(op, "sdpa", sdpa_math, _sdpa_takes,
-                           DispatchKey.CompositeExplicitAutograd)),
-    ])
+    # ATen registers SDPA's native implementation at CompositeImplicitAutograd.
+    kernel = _kernel(op, "sdpa", sdpa_math, _sdpa_takes, DispatchKey.CompositeImplicitAutograd)
+    return register_kernels(device_type, [(op, "Autograd{}", kernel), (op, "{}", kernel)])
 
 
 _PAIRED_UNIQUE_BRIDGE = torch.__version__.partition("+hpu_")[2].partition("-")[0] == "1.21.4"
