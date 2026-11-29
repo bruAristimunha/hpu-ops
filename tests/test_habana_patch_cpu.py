@@ -272,6 +272,16 @@ def test_compiled_float64_tangents_use_the_runtime_storage_offset():
             assert observed[-1][True, torch.float64] == 0
             assert observed[-1][True, torch.float32] == gs.storage_offset()
             assert observed[-1][False, torch.float64] == x.storage_offset()
+
+        # One gradient both passes through a view and feeds arithmetic for another input.
+        mixed = torch.compile(lambda a, b: a.reshape(3, 2) + b.square(), backend=backend)
+        a, b = d[:2].detach().requires_grad_(), d[:2].reshape(3, 2).detach().requires_grad_()
+        loss = mixed(a, b)
+        for i in (0, 3, 7):
+            upstream = d.flatten()[i:i + 6].reshape(3, 2)
+            ga, gb = torch.autograd.grad(loss, (a, b), upstream, retain_graph=True)
+            torch.testing.assert_close((ga, gb), (upstream.reshape_as(a), 2 * b * upstream))
+            assert torch._C._is_alias_of(ga, upstream) and ga.storage_offset() == i
     finally:
         undo()
         undo()
