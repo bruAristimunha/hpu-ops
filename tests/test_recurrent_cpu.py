@@ -46,9 +46,14 @@ def test_recurrent_outputs_gradients_and_strides(kind, batch_first):
     original, x, h = fixture(kind, batch_first)
     module = recurrent.compile_modules(copy.deepcopy(original), "cpu", "aot_eager")
     expected, actual = train(original, x, h), train(module, x, h)
-    for group, ref in zip(actual, expected):
+    for index, (group, ref) in enumerate(zip(actual, expected)):
         for got, want in zip(group, ref):
-            torch.testing.assert_close(got, want, rtol=2e-5, atol=3e-6)
+            # Double backward subtracts large terms. Allow one float32 rounding unit at
+            # the scale of each whole Hessian-vector product for near-cancelling entries.
+            atol = 3e-6
+            if index == 2:
+                atol += torch.finfo(want.dtype).eps * want.detach().abs().max().item()
+            torch.testing.assert_close(got, want, rtol=2e-5, atol=atol)
     for got, want in zip(actual[0], expected[0]):
         assert got.stride() == want.stride()
     assert module.state_dict().keys() == original.state_dict().keys()
@@ -83,8 +88,21 @@ def test_recurrent_preserves_native_forward_ad_and_unsupported_calls(monkeypatch
 
     monkeypatch.setattr(recurrent, "_compiled", unexpected)
     tangent = torch.ones_like(x)
-    for got, want in zip(torch.func.jvp(lambda v: module(v)[0], (x,), (tangent,)),
-                         torch.func.jvp(lambda v: original(v)[0], (x,), (tangent,))):
+    def jvp(model):
+        return torch.func.jvp(lambda v: model(v)[0], (x,), (tangent,))
+
+    try:
+        expected = jvp(original)
+    except NotImplementedError as original_error:
+        # PyTorch's CPU oneDNN LSTM has no forward-mode derivative on these builds.
+        with pytest.raises(NotImplementedError) as delegated:
+            jvp(module)
+        assert str(delegated.value) == str(original_error)
+        with torch.backends.mkldnn.flags(enabled=False):
+            expected, actual = jvp(original), jvp(module)
+    else:
+        actual = jvp(module)
+    for got, want in zip(actual, expected):
         torch.testing.assert_close(got, want)
     with torch.inference_mode():
         torch.testing.assert_close(module(x)[0], original(x)[0])
