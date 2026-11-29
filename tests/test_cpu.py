@@ -824,6 +824,37 @@ def test_mm_reduced_matches_aten_and_declines():
     assert composite._mm_takes(a.detach(), b.detach())
 
 
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("op,shapes", [
+    (torch.mm, [(2, 3, 4), (2, 4, 5)]),
+    (torch.bmm, [(2, 3), (3, 4)]),
+    (torch.bmm, [(1, 2, 3), (4, 3, 5)]),
+    (torch.addmm, [(4, 2, 5), (2, 3), (3, 5)]),
+    (torch.baddbmm, [(4, 2, 5), (1, 2, 3), (4, 3, 5)]),
+])
+def test_reduced_matrix_ops_reject_invalid_shapes(op, shapes, inference):
+    args = [torch.ones(shape, dtype=torch.bfloat16) for shape in shapes]
+    with torch.inference_mode(inference):
+        with pytest.raises(RuntimeError):
+            op(*args)
+        with cpu_as_hpu(composite.install_mm), cpu_as_hpu(composite.install_addmm):
+            with pytest.raises(RuntimeError):
+                op(*args)
+
+
+@pytest.mark.parametrize("op,shape", [(torch.addmm, (3, 4)), (torch.baddbmm, (2, 3, 4))])
+def test_full_precision_addmm_only_computes_the_requested_product(op, shape):
+    left = torch.randn(shape)
+    right = torch.randn(*shape[:-2], 4, 5)
+    bias = torch.randn(5)
+    expected = op(bias, left, right)
+    with cpu_as_hpu(composite.install_addmm), torch.inference_mode():
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            actual = op(bias, left, right)
+    torch.testing.assert_close(actual, expected)
+    assert "aten::matmul" not in {event.key for event in profile.key_averages()}
+
+
 def test_bf16_ns5_five_steps_match_aten():
     """#114 reproducer shape: five Newton-Schulz iterations in bf16 stay on ATen's result
     (stand-in tolerance is trajectory noise: bf16 rounding flips with summation order;
