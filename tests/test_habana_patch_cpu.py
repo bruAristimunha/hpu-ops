@@ -275,6 +275,56 @@ def test_channel_glu_decomposition_scope_and_ownership():
     assert table[op] is foreign
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_square_diagonal_backward_keeps_trace_gradients(dtype, monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-test")
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
+    table = {}
+    undo = habana_patch.patch_diagonal_backward(table, device_type="cpu")
+    op = torch.ops.aten.diagonal_backward.default
+    decompose = table[op]
+    g = torch.tensor([1.5, float("inf"), float("nan")], dtype=dtype)[:, None].expand(-1, 5)
+    strided = torch.arange(60, dtype=dtype).view(6, 10)[1::2, 1::2]
+    for grad in (g, g.contiguous(), g[:0], g[:, :0], strided):
+        shape = (*grad.shape, grad.shape[-1])
+        for dims in ((-2, -1), (1, 2)):
+            expected = op(grad, shape, 0, *dims)
+            actual = decompose(grad, shape, 0, *dims)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+            assert actual.stride() == expected.stride()
+
+    undo()
+    assert op not in table
+
+
+def test_diagonal_backward_decomposition_scope_and_lifetime(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.22.0-test")
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: False)
+    op = torch.ops.aten.diagonal_backward.default
+    table = {}
+    habana_patch.patch_diagonal_backward(table, device_type="cpu")()
+    assert not table
+    monkeypatch.setattr(torch, "__version__", "2.6.0+hpu_1.21.4-test")
+    undo = habana_patch.patch_diagonal_backward(table, device_type="cpu")
+    fn = table[op]
+    g = torch.ones(2, 3)
+    assert fn(g, (2, 3, 3), 0, -2, -1) is NotImplemented
+    monkeypatch.setattr(habana_patch.tpc, "_gaudi2", lambda: True)
+    for tensor, shape, offset, dims in (
+        (g, (2, 3, 4), 0, (-2, -1)), (g, (2, 3, 3), 1, (-2, -1)),
+        (g, (2, 3, 3), 0, (0, 2)), (g, (3, 3, 3), 0, (-2, -1)),
+        (g, (3,), 0, (0, 1)), (g.double(), (2, 3, 3), 0, (-2, -1)),
+        (g.to("meta"), (2, 3, 3), 0, (-2, -1)), (g, (2, 3, 3), 0, (-5, -1)),
+    ):
+        assert fn(tensor, shape, offset, *dims) is NotImplemented
+    habana_patch.patch_diagonal_backward(table, device_type="cpu")()
+    assert table[op] is fn
+    table[op] = torch.diag_embed
+    undo()
+    undo()
+    assert table[op] is torch.diag_embed
+
+
 def test_compiled_float64_tangents_use_the_runtime_storage_offset():
     from types import SimpleNamespace
 
