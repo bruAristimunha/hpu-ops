@@ -440,16 +440,23 @@ _HALF_MIN_FLOAT32 = 2.0**-150  # halfway between zero and the smallest float32 s
 
 
 def _reduced_addmm(op, bias, left, right, beta=1, alpha=1):
+    if (bias.dtype in REDUCED and isinstance(beta, float) and 0 < abs(beta) <= _HALF_MIN_FLOAT32
+            and left.ndim in (2, 3) and left.shape[-1] == 0):
+        # With an empty contraction, reduced ATen scales even a nonfinite bias
+        # when beta is nonzero. A float32 GEMM can round beta to zero and skip it.
+        bias, beta = bias * beta, 1
     # A nonzero alpha that rounds to float32 zero still multiplies the product in
     # reduced ATen, including 0 * inf. FP32 GEMM may return only the bias instead.
     if (isinstance(alpha, float) and 0 < abs(alpha) <= _HALF_MIN_FLOAT32
             and bias.dtype in REDUCED and not isinstance(beta, complex)):
         with torch.autocast(bias.device.type, enabled=False):
             wide_bias = bias.float()
-            # The neutral GEMM checks the matrix/bias shapes and retains a zero
-            # derivative for the bias when its scaled values must be ignored.
-            product = op(wide_bias, left.float(), right.float(), beta=0) * alpha
-            if abs(beta) <= _HALF_MIN_FLOAT32:
+            ignore_bias = abs(beta) <= _HALF_MIN_FLOAT32
+            # Keep one gradient path to the bias. An additional zero derivative
+            # from the neutral GEMM would turn an infinite incoming gradient into NaN.
+            neutral_bias = wide_bias if ignore_bias else wide_bias.detach()
+            product = op(neutral_bias, left.float(), right.float(), beta=0) * alpha
+            if ignore_bias:
                 return product.to(bias.dtype)
             return (wide_bias * beta + product).to(bias.dtype)
     return _matrix_opmath(op, bias, left, right, beta=beta, alpha=alpha)
@@ -479,7 +486,7 @@ def _baddbmm_backend(fallback):
     def backend(bias, left, right, beta=1, alpha=1):
         dtype = bias.dtype
         if (torch.is_inference_mode_enabled() and dtype == left.dtype == right.dtype
-                and (dtype == torch.float32 or (dtype in REDUCED and beta != 0 and abs(alpha) > _HALF_MIN_FLOAT32))
+                and (dtype == torch.float32 or (dtype in REDUCED and abs(beta) > _HALF_MIN_FLOAT32 and abs(alpha) > _HALF_MIN_FLOAT32))
                 and bias.layout == left.layout == right.layout == torch.strided
                 and bias.device == left.device == right.device and bias.ndim == left.ndim == right.ndim == 3
                 and bias.shape[:2] == left.shape[:2] and right.shape == (left.size(0), left.size(2), bias.size(2))):

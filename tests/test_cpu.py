@@ -945,6 +945,35 @@ def test_addmm_nonzero_alpha_rounded_to_zero(op, inference, beta):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("op", [torch.addmm, torch.baddbmm])
+def test_addmm_tiny_alpha_bias_gradient(op):
+    left = torch.ones(2, 2, dtype=torch.bfloat16)
+    grad = torch.tensor([[float("inf"), -float("inf")], [1.0, float("nan")]], dtype=left.dtype)
+    if op is torch.baddbmm:
+        left, grad = left.unsqueeze(0), grad.unsqueeze(0)
+    bias = torch.ones_like(left, requires_grad=True)
+    expected = torch.autograd.grad(op(bias, left, left, alpha=2.0**-150), bias, grad)[0]
+    with cpu_as_hpu(composite.install_mm), cpu_as_hpu(composite.install_addmm):
+        actual = torch.autograd.grad(op(bias, left, left, alpha=2.0**-150), bias, grad)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("op", [torch.addmm, torch.baddbmm])
+@pytest.mark.parametrize("alpha", [1.0, 2.0**-150])
+@pytest.mark.parametrize("inference", [False, True])
+def test_reduced_addmm_scales_nonfinite_bias_for_empty_contraction(op, alpha, inference):
+    bias = torch.tensor([[float("nan"), 1.0], [float("inf"), -float("inf")]], dtype=torch.bfloat16)
+    left = bias.new_empty(2, 0)
+    right = bias.new_empty(0, 2)
+    if op is torch.baddbmm:
+        bias, left, right = (t.unsqueeze(0) for t in (bias, left, right))
+    with torch.inference_mode(inference):
+        expected = op(bias, left, right, alpha=alpha, beta=2.0**-150)
+        with cpu_as_hpu(composite.install_mm), cpu_as_hpu(composite.install_addmm):
+            actual = op(bias, left, right, alpha=alpha, beta=2.0**-150)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
 def test_mm_checks_inner_dimensions_before_allocating_output():
     # The zero-element inputs need no storage. The invalid product's output size would overflow.
     left = torch.empty(2**62, 0)
