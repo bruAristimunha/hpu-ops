@@ -392,7 +392,7 @@ def mm_reduced(mat1, mat2):
 
 def _addmm_takes(input, mat1, mat2, beta=1, alpha=1):
     return (input.dtype in REDUCED and mat1.dtype == input.dtype and mat2.dtype == input.dtype
-            and beta != 0)
+            and beta != 0 and alpha != 0)
 
 
 def _mm_takes(mat1, mat2):
@@ -401,35 +401,27 @@ def _mm_takes(mat1, mat2):
 
 def _install_matrix_op(device_type, op, name, takes):
     def reduced(*tensors, **kwargs):
-        return _matrix_opmath(op.default, *tensors, **kwargs)
+        return _matrix_opmath(op, *tensors, **kwargs)
 
-    def backend(*tensors, **kwargs):
-        if takes(*tensors, **kwargs):
-            count(name)
-            return reduced(*tensors, **kwargs)
-        left, right = tensors[-2:]
-        out = left.new_empty((*left.shape[:-1], *right.shape[-1:]))
-        with torch._C._AutoDispatchBelowADInplaceOrView():
-            return op.out(*tensors, **kwargs, out=out)
-
+    # The structured backend validates the inputs and sizes the output before calling the device's .out kernel.
+    backend = _kernel(op, name, reduced, takes, DispatchKey.CompositeExplicitAutogradNonFunctional)
     # AOT decomposes through Autograd. A traced addmm kernel would redispatch into itself (#112).
     return chain([
-        register_kernels(device_type, [(op.default, "Autograd{}",
-                                        _kernel(op.default, name, reduced, takes, DispatchKey.Autograd))]),
-        override_kernels(device_type, [(op.default, backend)]),
+        register_kernels(device_type, [(op, "Autograd{}", _kernel(op, name, reduced, takes, DispatchKey.Autograd))]),
+        override_kernels(device_type, [(op, backend)]),
     ])
 
 
 def install_addmm(device_type):
-    """Accumulate 16-bit addmm and baddbmm in float32; beta=0 and full precision use the native kernel."""
+    """Accumulate 16-bit addmm and baddbmm in float32 when both coefficients are nonzero."""
     return chain([_install_matrix_op(device_type, op, "addmm", _addmm_takes)
-                  for op in (aten.addmm, aten.baddbmm)])
+                  for op in (aten.addmm.default, aten.baddbmm.default)])
 
 
 def install_mm(device_type):
     """Accumulate 16-bit mm and bmm in float32 using the requested operation's shape rules."""
     return chain([_install_matrix_op(device_type, op, "mm", _mm_takes)
-                  for op in (aten.mm, aten.bmm)])
+                  for op in (aten.mm.default, aten.bmm.default)])
 
 
 def one_hot(input, num_classes=-1):

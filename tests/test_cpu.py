@@ -842,6 +842,27 @@ def test_reduced_matrix_ops_reject_invalid_shapes(op, shapes, inference):
                 op(*args)
 
 
+def test_addmm_zero_alpha_preserves_native_nonfinite_handling():
+    left = torch.ones(2, 3, dtype=torch.bfloat16)
+    left[0, 0] = torch.inf
+    right = torch.ones(3, 4, dtype=left.dtype)
+    bias = torch.ones(4, dtype=left.dtype)
+    expected = torch.addmm(bias, left, right, alpha=0)
+    with cpu_as_hpu(composite.install_addmm) as calls:
+        actual = torch.addmm(bias, left, right, alpha=0)
+        assert calls["addmm"] == 0
+    torch.testing.assert_close(actual, expected, equal_nan=True)
+
+
+def test_mm_checks_inner_dimensions_before_allocating_output():
+    # The zero-element inputs need no storage. The invalid product's output size would overflow.
+    left = torch.empty(2**62, 0)
+    right = torch.empty(2, 4)
+    with cpu_as_hpu(composite.install_mm), torch.inference_mode():
+        with pytest.raises(RuntimeError, match="shapes cannot be multiplied"):
+            torch.mm(left, right)
+
+
 @pytest.mark.parametrize("op,shape", [(torch.addmm, (3, 4)), (torch.baddbmm, (2, 3, 4))])
 def test_full_precision_addmm_only_computes_the_requested_product(op, shape):
     left = torch.randn(shape)
