@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 from torch._dynamo.backends import registry
+from torch.utils.checkpoint import checkpoint
 
 from hpu_ops import habana_patch
 from hpu_ops._dispatch import _STATE
@@ -37,6 +38,32 @@ class MixedMasks(nn.Module):
         return x
 
 
+class CheckpointMasks(nn.Module):
+    def __init__(self, placement):
+        super().__init__()
+        self.bias = nn.Parameter(torch.zeros(5, 5))
+        self.placement = placement
+
+    @staticmethod
+    def learned(x, bias):
+        return torch.nn.functional.scaled_dot_product_attention(x, x, x, attn_mask=bias)
+
+    @staticmethod
+    def fixed(x, bias):
+        return torch.nn.functional.scaled_dot_product_attention(x, x, x, attn_mask=bias.detach())
+
+    def forward(self, x):
+        if self.placement == "conditional":
+            return torch.cond(x.sum() > 0, self.learned, self.fixed, (x, self.bias))
+        if self.placement == "each":
+            left = checkpoint(self.learned, x, self.bias, use_reentrant=False)
+        else:
+            left = self.learned(x, self.bias)
+        if self.placement == "break":
+            torch._dynamo.graph_break()
+        return left + checkpoint(self.fixed, x, self.bias, use_reentrant=False)
+
+
 @pytest.mark.parametrize("layers,grad,override,selected", [
     (1, True, True, False),
     (2, True, True, True),
@@ -45,6 +72,10 @@ class MixedMasks(nn.Module):
     ("split", True, True, False),
     ("one_fused", True, True, True),
     ("two_fused", True, True, True),
+    ("checkpoint_across", True, True, True),
+    ("checkpoint_each", True, True, True),
+    ("checkpoint_break", True, True, False),
+    ("checkpoint_conditional", True, True, False),
 ])
 def test_dynamic_training_recipe_scope(monkeypatch, layers, grad, override, selected):
     captures = []
@@ -62,6 +93,8 @@ def test_dynamic_training_recipe_scope(monkeypatch, layers, grad, override, sele
             model = SplitAttention()
         elif layers in ("one_fused", "two_fused"):
             model = MixedMasks(1 if layers == "one_fused" else 2)
+        elif isinstance(layers, str) and layers.startswith("checkpoint_"):
+            model = CheckpointMasks(layers.removeprefix("checkpoint_"))
         else:
             model = nn.Sequential(*(Attention() for _ in range(layers)))
         backend = partial(habana_patch._compile_dynamic_graph, device_type="cpu")

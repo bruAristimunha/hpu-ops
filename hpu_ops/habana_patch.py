@@ -76,15 +76,29 @@ def _has_dynamic_conv2d(graph, device_type):
     return False
 
 
+def _attention_nodes(graph):
+    """AOTAutograd inlines activation-checkpoint bodies into the surrounding training graph."""
+    checkpoint = getattr(torch.ops.higher_order, "tag_activation_checkpoint", None)
+    for node in graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target in _SDPA:
+            yield node
+        elif node.target is checkpoint:
+            body = node.args[0]
+            if isinstance(body, torch.fx.Node) and body.op == "get_attr":
+                module = graph.owning_module.get_submodule(body.target)
+                if isinstance(module, torch.fx.GraphModule):
+                    yield from _attention_nodes(module.graph)
+
+
 def _needs_static_sdpa_recipes(graph, device_type, *, include_stacked):
     """Gaudi2 1.21.4 miscompiles mixed math/fused backward and stacked fused backward at a symbolic batch."""
     if not _STATE.get("vendor_fused_attention"):
         return False
     learned = fused = False
     fused_backwards = 0
-    for node in graph.nodes:
-        if node.op != "call_function" or node.target not in _SDPA:
-            continue
+    for node in _attention_nodes(graph):
         query = _example_value(node.args[0] if node.args else node.kwargs.get("query"))
         result = _example_value(node)
         if (not isinstance(query, torch.Tensor) or query.device.type != device_type or query.ndim < 3
