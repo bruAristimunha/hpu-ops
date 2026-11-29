@@ -267,7 +267,10 @@ def sdpa_math(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
     dtype = _opmath(query.dtype)
     with torch.autocast(query.device.type, enabled=False):
         q, k, v = query.to(dtype), key.to(dtype), value.to(dtype)
-        scores = q @ k.transpose(-2, -1) * (scale if scale is not None else query.shape[-1] ** -0.5)
+        # As in ATen's math SDPA, scale both operands before their products can overflow or underflow.
+        root_scale = query.size(-1) ** -0.25 if scale is None else math.sqrt(abs(scale))
+        query_scale = -root_scale if scale is not None and scale < 0 else root_scale
+        scores = (q * query_scale) @ (k.transpose(-2, -1) * root_scale)
         if is_causal:
             attn_mask = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool,
                                    device=query.device).tril()
