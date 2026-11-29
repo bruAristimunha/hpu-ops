@@ -594,10 +594,16 @@ def tri_inverse(T, upper, unitriangular=False):
     n = T.shape[-1]
     m = 1 << (n - 1).bit_length()  # pad to a power of two
     L = torch.tril(T, -1 if unitriangular else 0)
-    L = F.pad(L, (0, m - n, 0, m - n))
-    ones = torch.ones(m, dtype=T.dtype, device=T.device)
-    # unit diagonal where implied or padded
-    L = L + torch.diag_embed(ones if unitriangular else F.pad(ones[:n] * 0, (0, m - n), value=1.0))
+    # constant_pad_nd on rank-three matrices fails in dynamic Gaudi graphs.
+    # Extend L with an identity block before merging the inverse blocks.
+    if m > n:
+        right = L.new_zeros((*L.shape[:-1], m - n))
+        L = torch.cat((L, right), dim=-1)
+        bottom = L.new_zeros((*L.shape[:-2], m - n, m))
+        L = torch.cat((L, bottom), dim=-2)
+    diagonal = (torch.ones(m, dtype=T.dtype, device=T.device) if unitriangular else
+                (torch.arange(m, device=T.device) >= n).to(T.dtype))
+    L = L + torch.diag_embed(diagonal)
     # [..., m, 1, 1]: inverses of the 1x1 diagonal blocks
     X = (1.0 / torch.diagonal(L, dim1=-2, dim2=-1)).unsqueeze(-1).unsqueeze(-1)
     s = 1
@@ -858,14 +864,12 @@ class Cholesky(torch.autograd.Function):
         with torch._C._AutoDispatchBelowADInplaceOrView(), torch.autocast(A.device.type, enabled=False):
             insert_batch = A.dim() == 3 and A.shape[0] == A.shape[-1]
             matrix = A.unsqueeze(1) if insert_batch else A
-            # Habana reads the lower triangle for both values of upper. Transposing the input
-            # selects the requested triangle. Choose the out strides so the public factor is
-            # column-major in both cases, as ATen's functional and Meta kernels specify.
-            matrix = matrix.mT if upper else matrix
-            out = torch.empty_like(matrix, memory_format=torch.contiguous_format)
-            out = out if upper else out.mT
-            aten.linalg_cholesky.out(matrix, out=out)
-            factor = out.mT if upper else out
+            # Habana always factors the lower triangle. The lazy bridge writes its
+            # .out result in row-major order even if the caller supplies other strides.
+            matrix = matrix.mT.contiguous() if upper else matrix
+            lower = torch.empty_like(matrix, memory_format=torch.contiguous_format)
+            aten.linalg_cholesky.out(matrix, out=lower)
+            factor = lower.mT if upper else lower.mT.clone(memory_format=torch.contiguous_format).mT
             return factor.squeeze(1) if insert_batch else factor
 
     @staticmethod
