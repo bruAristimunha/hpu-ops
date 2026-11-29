@@ -95,6 +95,36 @@ def test_recipe_options_for_dynamo_graphs(monkeypatch, dynamic, module, shape, c
         torch._dynamo.reset()
 
 
+def test_checkpointed_conv_selects_recipe_for_its_parent_graph(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    conv = nn.Conv2d(3, 4, 1)
+    captures = []
+
+    def forward(x):
+        return checkpoint(conv, x, use_reentrant=False)
+
+    def record(gm, inputs, **kwargs):
+        captures.append(kwargs)
+        return gm.forward
+
+    original = registry.lookup_backend
+    monkeypatch.setattr(registry, "lookup_backend", lambda b: record if b == "hpu_backend" else original(b))
+    torch._dynamo.reset()
+    try:
+        backend = partial(habana_patch._compile_dynamic_graph, device_type="cpu")
+        compiled = torch.compile(forward, backend=backend, dynamic=True, fullgraph=True)
+        for n in (2, 7, 3):
+            x = torch.randn(n, 3, 4, 5, requires_grad=True)
+            want = conv(x)
+            actual = compiled(x)
+            torch.testing.assert_close(actual, want)
+            torch.testing.assert_close(torch.autograd.grad(actual.sum(), x), torch.autograd.grad(want.sum(), x))
+        assert captures and all(options == {"options": {"force_static_compile": True}} for options in captures)
+    finally:
+        torch._dynamo.reset()
+
+
 def test_public_helper_selects_backend_only_for_dynamic_shapes(monkeypatch):
     model = nn.Linear(3, 2)
     monkeypatch.setattr(model, "to", lambda device: model)

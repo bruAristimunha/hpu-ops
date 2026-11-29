@@ -65,7 +65,9 @@ def _compile_dynamic_graph(graph_module, example_inputs, *, device_type="hpu"):
     from torch._dynamo.backends.registry import lookup_backend
 
     backend = lookup_backend("hpu_backend")
-    if _has_dynamic_conv2d(graph_module.graph, device_type):
+    # Dynamo stores higher-order op bodies (e.g. activation checkpointing) as FX submodules.
+    if any(_has_dynamic_conv2d(module.graph, device_type)
+           for module in graph_module.modules() if isinstance(module, torch.fx.GraphModule)):
         return backend(graph_module, example_inputs, options={"force_static_compile": True})
     return backend(graph_module, example_inputs)
 
