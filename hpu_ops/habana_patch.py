@@ -35,6 +35,54 @@ _AS_STRIDED_DECOMP_OPS = (
     (torch.ops.aten.diagonal.default, "diagonal_decomp"),
 )
 
+_CONV2D = (torch.conv2d, torch.ops.aten.conv2d, torch.ops.aten.conv2d.default, torch.ops.aten.conv2d.padding)
+_CONVOLUTION = (torch.convolution, torch._convolution, torch.ops.aten.convolution,
+                torch.ops.aten.convolution.default, torch.ops.aten._convolution,
+                torch.ops.aten._convolution.default, torch.ops.aten._convolution.deprecated)
+
+
+def _has_dynamic_conv2d(graph, device_type):
+    """Whether a batched, non-transposed 2-D convolution has a symbolic batch size."""
+    for node in graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target in _CONVOLUTION:
+            transposed = node.args[6] if len(node.args) > 6 else node.kwargs.get("transposed")
+            if transposed is not False:
+                continue
+        elif node.target not in _CONV2D:
+            continue
+        input_node = node.args[0] if node.args else node.kwargs.get("input")
+        if isinstance(input_node, torch.fx.Node):
+            value = input_node.meta.get("example_value", input_node.meta.get("val"))
+            if (isinstance(value, torch.Tensor) and value.device.type == device_type and value.ndim == 4
+                    and isinstance(value.shape[0], torch.SymInt)):
+                return True
+    return False
+
+
+def _compile_dynamic_graph(graph_module, example_inputs, *, device_type="hpu"):
+    from torch._dynamo.backends.registry import lookup_backend
+
+    backend = lookup_backend("hpu_backend")
+    if _has_dynamic_conv2d(graph_module.graph, device_type):
+        return backend(graph_module, example_inputs, options={"force_static_compile": True})
+    return backend(graph_module, example_inputs)
+
+
+def dynamic_compile_backend():
+    """On Gaudi2 bridge 1.21.4, specialize **device recipes** for symbolic-batch Conv2d (#42).
+
+    Dynamo keeps its symbolic graph. The bridge captures the option in each recipe module
+    and caches its static recipes by input shape. Other graphs keep the bridge defaults.
+    """
+    from . import tpc
+
+    bridge_version = torch.__version__.partition("+hpu_")[2].partition("-")[0]
+    if bridge_version == "1.21.4" and not tpc.lazy_mode() and tpc._gaudi2():
+        return _compile_dynamic_graph
+    return "hpu_backend"
+
 
 def fill_missing_output_strides(graph_module):
     """Fill ``meta["output_strides"]`` on placeholders that lack it, from ``meta["val"]``.
