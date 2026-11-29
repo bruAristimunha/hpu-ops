@@ -10,17 +10,14 @@ no model code changes. Counts are the Braindecode zoo (104 models) unless said o
 | mode | proven | remaining |
 |---|---|---|
 | eager | 104/104 | — |
-| compiled (`hpu_backend`, static) | 104/104 (EpiNT inference under `no_grad`, not `inference_mode`) | — |
+| compiled (`hpu_backend`, static) | 104/104 completed across the original census and targeted reruns. EpiNT inference used `no_grad`. | Dynamo reached its cache limit in the shared census process. The count includes eager execution. A fresh-process BrainTokenizer run failed during compiled training. [Census protocol](INVENTORY.md) |
 | lazy | 99/104 stock recount; 103/104 with segmented; every model passes some lazy route | NeuroPose fails only in the batched census (passes isolated) |
-| spd zoo (13/21 timed, synced) | lazy fastest for 11, compiled-static for SPDResNet + CorNet | TensorCSPNet/GraphCSPNet compiled slower (eigh-bound, graph breaks) |
+| spd zoo (13/21 timed in original census) | Static compilation was fastest for SPDResNet and CorNet in the census. On synthetic GraphCSPNet inputs at batch 32, a later run measured 116.5 ms/step compiled and 130.9 ms/step lazy, with four Dynamo graph breaks in the compiled run. [GraphCSPNet measurements](https://github.com/bruAristimunha/hpu-ops/issues/83#issuecomment-7205699780) | TensorCSPNet was slower compiled in the original census. |
 
-Routing: `strict_sweep --auto` tries compiled (static), lazy, then segmented lazy per model in
-subprocesses and records the first working mode (`auto_chosen`); on GCNsNet the segmented pass
-also measured fastest in the latest run (85.1 vs lazy 114.4 vs compiled 129.0 ms/step).
-
-Routing: `strict_sweep --auto` tries compiled (static), lazy, then segmented lazy per model in
-subprocesses and records the first working mode (`auto_chosen`); on GCNsNet the segmented pass
-also measured fastest in the latest run (85.1 vs lazy 114.4 vs compiled 129.0 ms/step).
+The sweep's `--auto` option tries static compilation, lazy execution, then segmented lazy
+execution in fresh processes. It records the first successful mode in `auto_chosen`.
+GCNsNet measured 85.1 ms/step with segmented lazy execution, 114.4 ms/step with lazy
+execution, and 129.0 ms/step with static compilation.
 
 ## The incompatibilities
 
@@ -33,9 +30,9 @@ also measured fastest in the latest run (85.1 vs lazy 114.4 vs compiled 129.0 ms
 | 5 | `group_norm` with a symbolic batch (second batch size under default `torch.compile`) raises `aten::IntImplicit isn't registered` | the batch reaches `native_group_norm` as a SymInt argument, which Habana converts with a TorchScript symbol that has no dispatcher schema (#42) | 8 Braindecode models with GroupNorm | `norm.install_group_norm`: traced reshape/`var_mean` composite that takes no size as an int argument; static shapes keep Gaudi's kernel | fixed |
 | 6 | `glu` on a permuted intermediate is rejected in lazy inference | Habana's lazy GLU graph assumes the split dim's layout | BrainModule, FNIRS4D (lazy inference) | `composite.install_glu` at the backend key in lazy mode: `a * sigmoid(b)` (#70) | fixed |
 | 7 | `one_hot` with an inferred class count (`num_classes=-1`) is rejected | Habana's kernel requires an explicit count; ATen's composite reaches the same kernel | GCNsNet graph coarsening | `composite.install_one_hot`: equality against `arange` (#67) | fixed |
-| 8 | float64 is stored as float32; float64 `eigh` routes to the CPU | Gaudi2 has no float64 arithmetic | GBWAtt (spd_learn, 30 eigh/step) | `HPU_OPS_FLOAT64=card` (float32 precision, zero rows); a double-single Jacobi eigh prototypes at 3.4e-12 vs float64 on ill-conditioned spectra (#64) | precision decision open |
+| 8 | float64 is stored as float32; float64 `eigh` routes to the CPU | Gaudi2 has no float64 arithmetic | GBWAtt (spd_learn) | The default uses the CPU float64 route. spd_learn reduced a ten-iteration barycenter from 30 eigendecompositions to 20 by sharing eigenpairs. `HPU_OPS_EIGH_DS=1` opts into on-card double-single refinement. [#64](https://github.com/bruAristimunha/hpu-ops/issues/64#issuecomment-7205700408) | On the ill-conditioned test spectrum, relative eigenvalue error was 7.2e-8 with refinement and 1.7e-7 with float32. [#108](https://github.com/bruAristimunha/hpu-ops/pull/108) |
 | 9 | Compiled `inference_mode` graphs fail `synStatus 26`, whole-model and per-child | Habana's recipe compiler rejects the inference-mode graph specifically; the same model compiles under `no_grad` | EpiNT compiled inference | run compiled inference under `torch.no_grad()` instead of `torch.inference_mode()` (measured passing; manual SDPA and per-child compile do not help) | workaround; vendor recipe |
-| 10 | Default-dynamic compiled inference raises `KeyError: 'output_strides'` | Habana recipe compiler bug with dynamic shapes (#63) | TensorCSPNet, GyroAtt (spd_learn) | compile with `dynamic=False` (the census does) | vendor; workaround known |
+| 10 | Default-dynamic compiled inference raises `KeyError: 'output_strides'` | Habana recipe compiler bug with dynamic shapes (#63) | TensorCSPNet, GyroAtt (spd_learn) | `enable()` fills missing placeholder strides from tensor metadata before the vendor recipe compiler reads them | Dynamic inference matched eager output exactly on the Gaudi2 reproducer. [#106](https://github.com/bruAristimunha/hpu-ops/pull/106) |
 | 11 | Traced composites returned `NotImplemented` outside inference, breaking compiled graphs | Dynamo casts the sentinel to Tensor in extrema's py kernels | SPD compiled graphs (#60) | traced decline in linalg (#62): graphs keep the aten ops, the runtime dispatches to the TPC kernels | fixed |
 | 12 | `argmax.out` layout, lazy conv band 129..255, `unfold`, `renorm`, 0-d embedding grads, `roll` of strided inputs | assorted missing or wrong Habana kernels (each with a reproducer in `repro/`) | MEGGPT, EEGInceptionMI, and the op-level sweep | composites in `hpu_ops/composite.py` (#43, #65, #66 and neighbours) | fixed |
 | 13 | Lazy graph segfault after `.item()` / `bool()` in a forward (stock Braindecode quantizers) | Habana's lazy compiler segfaults when the 8192-code k-means `initialize` loop is fused into the graph that produced its vectors; the loop as its own graph compiles | NeuroRVQTokenizer (lazy, stock) | `small.install_scalar_dense`: flush the pending lazy graph (`mark_step`) before Habana's scalar read, at the autograd and backend keys (backend covers `inference_mode` reads); the read itself still syncs - removing it needs the value mirrored in Python | fixed (crash); sync is inherent |

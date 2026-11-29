@@ -71,6 +71,7 @@ def test_recipe_options_for_dynamo_graphs(monkeypatch, dynamic, module, shape, c
     original = registry.lookup_backend
 
     def record(gm, inputs, **kwargs):
+        assert not habana_patch._has_dynamic_conv2d(gm.graph, "hpu")
         options.append(kwargs)
         return gm.forward
 
@@ -94,15 +95,14 @@ def test_recipe_options_for_dynamo_graphs(monkeypatch, dynamic, module, shape, c
         torch._dynamo.reset()
 
 
-def test_public_helper_gates_device_and_dynamic(monkeypatch):
+def test_public_helper_selects_backend_only_for_dynamic_shapes(monkeypatch):
     model = nn.Linear(3, 2)
     monkeypatch.setattr(model, "to", lambda device: model)
     monkeypatch.setattr(hpu_ops, "enable", lambda: None)
     sentinel = object()
     monkeypatch.setattr(habana_patch, "dynamic_compile_backend", lambda: sentinel)
     monkeypatch.setattr(torch, "compile", lambda model, **kwargs: (kwargs["backend"], kwargs["dynamic"]))
-    for device, dynamic, want in (("cpu", True, "hpu_backend"), ("hpu", False, "hpu_backend"),
-                                  ("hpu", None, sentinel)):
-        assert hpu_ops.compile(model, None, device=device, dynamic=dynamic) == (want, dynamic)
+    assert hpu_ops.compile(model, None, dynamic=False) == ("hpu_backend", False)
+    assert hpu_ops.compile(model, None, dynamic=None) == (sentinel, None)
     with pytest.warns(UserWarning, match="backward"):
         assert hpu_ops.compile(model, None, dynamic=True) == (sentinel, True)

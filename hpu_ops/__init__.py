@@ -384,7 +384,7 @@ def compile(model, example_input, device="hpu", dynamic=False):
         materialize(model, example_input)
     model = model.to(device)
     backend = "hpu_backend"
-    if dynamic is not False and torch.device(device).type == "hpu":
+    if dynamic is not False:
         from . import habana_patch
 
         backend = habana_patch.dynamic_compile_backend()
