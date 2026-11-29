@@ -857,6 +857,95 @@ def test_sdpa_math_head_shapes(heads, gqa):
     torch.testing.assert_close(got_grads, grads)
 
 
+@pytest.mark.parametrize("mask_shape,score_heads", [((7, 1, 3, 5), 2), ((1, 1, 2, 3, 5), 2), ((1, 4, 3, 5), 1)])
+@pytest.mark.parametrize("boolean", [False, True])
+def test_sdpa_eager_mask_cannot_enlarge_attention_weights(mask_shape, score_heads, boolean):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.randn(1, score_heads, 3, 4)
+    k = torch.randn(1, score_heads, 5, 4)
+    v = torch.randn(1, score_heads, 5, 6)
+    mask = torch.randn(mask_shape)
+    mask = mask > 0 if boolean else mask
+    with sdpa_kernel(SDPBackend.MATH), pytest.raises(RuntimeError, match="broadcast shape"):
+        F.scaled_dot_product_attention(q, k, v, mask)
+    with cpu_as_hpu(composite.install_sdpa), pytest.raises(RuntimeError, match="broadcast shape"):
+        F.scaled_dot_product_attention(q, k, v, mask)
+
+
+@pytest.mark.parametrize("transform", ["vmap", "compile"])
+def test_sdpa_mask_broadcast_matches_native_transforms(transform):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.randn(1, 2, 3, 4)
+    k = torch.randn(1, 2, 5, 4)
+    v = torch.randn(1, 2, 5, 6)
+    shape = (2, 7, 1, 3, 5) if transform == "vmap" else (7, 1, 3, 5)
+    mask = torch.randn(shape, requires_grad=True)
+
+    def run(attention=F.scaled_dot_product_attention):
+        def with_mask(bias):
+            return attention(q, k, v, bias)
+
+        call = torch.vmap(with_mask) if transform == "vmap" else torch.compile(with_mask, backend="aot_eager")
+        out = call(mask)
+        return out, torch.autograd.grad(out.sum(), mask)[0]
+
+    torch._dynamo.reset()
+    try:
+        with sdpa_kernel(SDPBackend.MATH):
+            reference = run()
+        torch._dynamo.reset()
+        with sdpa_kernel(SDPBackend.MATH), cpu_as_hpu(composite.install_sdpa) as calls:
+            actual = run()
+            if transform == "vmap":
+                # The public vmap dispatch rule can run above the device key. Check the math function itself too.
+                torch.testing.assert_close(run(composite.sdpa_math), reference)
+            else:
+                assert calls["sdpa"] > 0
+        torch.testing.assert_close(actual, reference)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy", "compiled"])
+def test_sdpa_gaudi2_all_masked_rows_keep_finite_gradients(monkeypatch, mode):
+    from hpu_ops import tpc
+
+    q, k, v = [torch.randn(2, 3, n, d, requires_grad=True) for n, d in ((3, 4), (5, 4), (5, 6))]
+    mask = torch.tensor([[False] * 5, [True, False, True, False, True], [True] * 5])
+    grad = torch.randn(2, 3, 3, 6)
+
+    def evaluate(fn):
+        out = fn(q, k, v, mask)
+        return (out, *torch.autograd.grad(out, (q, k, v), grad))
+
+    want = evaluate(composite.sdpa_math)
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: mode == "lazy")
+    torch._dynamo.reset()
+    try:
+        fn = (torch.compile(composite.sdpa_math, backend="aot_eager", fullgraph=True) if mode == "compiled"
+              else composite.sdpa_math)
+        got = evaluate(fn)
+        torch.testing.assert_close(got, want)
+        assert not got[0][:, :, 0].any() and not got[1][:, :, 0].any()
+    finally:
+        torch._dynamo.reset()
+
+
+def test_sdpa_row_guard_preserves_genuine_nans(monkeypatch):
+    from hpu_ops import tpc
+
+    monkeypatch.setattr(composite, "_SDPA_SOFTMAX_BRIDGE", True)
+    monkeypatch.setattr(tpc, "_gaudi2", lambda: True)
+    monkeypatch.setattr(tpc, "lazy_mode", lambda: True)
+    scores = torch.tensor([[-torch.inf, -torch.inf], [-torch.inf, torch.nan], [1., 2.]])
+    torch.testing.assert_close(composite._sdpa_softmax(scores), torch.ops.aten._safe_softmax(scores, -1),
+                               equal_nan=True)
+
+
 def test_sdpa_math_invalid_dtypes_keep_native_errors():
     x = torch.randn(2, 3, 4)
     mask = torch.ones(3, 3, dtype=torch.float64)
