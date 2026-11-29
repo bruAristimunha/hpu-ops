@@ -202,6 +202,32 @@ def _attention_fused(device_type="hpu"):
                for op in ("scaled_dot_product_attention", "_scaled_dot_product_fused_attention_overrideable"))
 
 
+def _honor_gelu_approximation():
+    """Cache per-call GELU on Gaudi2. Return True if the bridge already fixed the formula to tanh."""
+    flag = "PT_HPU_FORCE_TANH_FOR_GELU"
+    torch_version, _, bridge_build = torch.__version__.partition("+hpu_")
+    if flag in os.environ or torch_version != "2.6.0" or bridge_build.partition("-")[0] != "1.21.4":
+        return False
+    hpu = getattr(torch, "hpu", None)
+    if hpu is None or not hpu.is_available():
+        return False
+    from habana_frameworks.torch.utils import _experimental_C
+
+    # get_device_name calls _lazy_init(). This native query can read the generation before device acquisition.
+    if _experimental_C.get_device_type() != int(_experimental_C.synDeviceType.synDeviceGaudi2):
+        return False
+
+    from habana_frameworks.torch.internal import bridge_config
+
+    # The native getter reads the environment once. Restore it immediately after the lookup.
+    os.environ[flag] = "0"
+    try:
+        return bridge_config.get_pt_hpu_force_tanh_for_gelu()
+    finally:
+        if os.environ.get(flag) == "0":
+            del os.environ[flag]
+
+
 def _strict_from_env():
     from . import _strict
 
@@ -284,7 +310,12 @@ def _enable():
     _STATE["vendor_fused_attention"] = vendor_fused_attention
     _STATE["enabling"] = True
     try:
+        gelu_already_forced = _honor_gelu_approximation()
         _strict_from_env()
+        if gelu_already_forced:
+            warnings.warn("hpu_ops: the Gaudi bridge already cached forced tanh GELU. For exact GELU, "
+                          "start a new process and call hpu_ops.enable() before the first HPU GELU "
+                          "or export PT_HPU_FORCE_TANH_FOR_GELU=0 before starting Python.", stacklevel=3)
         for caught in path_warnings:  # last, as the attention hint: under -W error the fixes are already in
             warnings.warn(caught.message, stacklevel=2)
         if not vendor_fused_attention:
