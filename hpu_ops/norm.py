@@ -17,7 +17,8 @@ import torch
 from torch._C import DispatchKey
 from torch._prims_common import suggest_memory_format
 
-from ._dispatch import chain, count, override_kernels, register_kernels, replace_py_kernels, static
+from ._dispatch import (chain, count, gaudi1_eager, override_kernels, register_kernels, register_paired,
+                        replace_py_kernels, static)
 
 aten = torch.ops.aten
 REDUCED = (torch.float16, torch.bfloat16)
@@ -190,3 +191,22 @@ def install_instance_norm(device_type):
         register_kernels(device_type, [(op, "Autograd{}", _instance_norm_kernel(op, device_type, below))]),
         override_kernels(device_type, [(op, _instance_norm_kernel(op, device_type, below))]),
     ])
+
+
+def _rms_norm_kernel(original):
+    def kernel(input, normalized_shape, weight=None, eps=None):
+        # Gaudi 1.21.4 fails to compile pow(x, 2) on expanded latents.
+        if input.dtype == torch.float32 and any(isinstance(s, int) and s == 0 for s in input.stride()):
+            input = input.contiguous()
+        return original(input, normalized_shape, weight, eps)
+
+    return kernel
+
+
+def install_rms_norm(device_type):
+    """Materialize broadcast views before ATen computes their mean square."""
+    if not gaudi1_eager(device_type):
+        return lambda: None
+    op = aten.rms_norm.default
+    kernel = _rms_norm_kernel(functools.partial(op._op_dk, DispatchKey.CompositeImplicitAutograd))
+    return register_paired(device_type, [[(op, "Autograd{}", kernel), (op, "{}", kernel)]])

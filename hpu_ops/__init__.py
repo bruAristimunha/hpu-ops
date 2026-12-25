@@ -26,7 +26,9 @@ at the tensor's pickling:
   symbolic ``aten.expand.default`` fixes Habana's ``BroadcastOperator`` crash, and rewriting ``int64``
   ``aten.constant_pad_nd.default`` avoids ``hpu.constant_pad_nd_ds`` ``synStatus 26`` (inference of ``NeuroRVQ``,
   ``NeuroRVQTokenizer``, ``DIVER1`` and ``LaBraM`` now compiles at ``16 <-> 128``; Habana's own dynamic-shape bugs
-  remain, see the README). Static ``expand``, non-``int64`` dtypes, and eager calls keep Gaudi's path.
+  remain, see the README). Static ``expand`` and non-``int64`` dtypes keep Gaudi's path.
+- On first-generation Gaudi with bridge 1.21.4, eager mode also corrects left padding of int64 vectors
+  (NeuroRVQ) and materializes expanded float32 inputs before RMSNorm squares them (BrainOF).
 - ``glu`` as ``a * sigmoid(b)`` (``composite``): Gaudi rejects BrainModule's channel gate after a convolution in
   compiled inference and its permuted intermediate in lazy inference.
 - ``renorm`` as norm, scale and multiply (``composite``): it has no HPU kernel and ran on the CPU (SSTDPN).
@@ -142,7 +144,7 @@ import torch
 
 from . import (assert_async, composite, conv, dynshape, eigh, extrema, im2col, indexing, lazy_compile, linalg, norm,  # noqa: F401
                quantile, serialization, small, tpc, upsample, wide)
-from ._dispatch import _ENABLE_LOCK, _STATE, chain
+from ._dispatch import _ENABLE_LOCK, _STATE, chain, gaudi_generation_1214
 from ._strict import CPUExecutionError, strict  # noqa: F401
 from ._strict import check as strict_check, format_report as strict_format_report  # noqa: F401
 from ._strict import report as strict_report, reset as strict_reset  # noqa: F401
@@ -157,8 +159,8 @@ FIXES = (upsample.install_linear, upsample.install_linear_forward, upsample.inst
          composite.install_embedding, composite.install_roll, composite.install_circular_height, composite.install_sdpa, composite.install_addmm, composite.install_mm, composite.install_unique, composite.install_one_hot, composite.install_unfold,
          composite.install_unfold_backward, composite.install_max_pool1d, composite.install_scatter_bool, composite.install_gather, composite.install_standard_gamma, norm.install_group_norm,
 
-         norm.install_instance_norm, norm.install_batch_norm, dynshape.install_expand,
-         dynshape.install_pad_int64, indexing.install_index,
+         norm.install_instance_norm, norm.install_batch_norm, norm.install_rms_norm, dynshape.install_expand,
+         dynshape.install_pad_int64, dynshape.install_eager_pad, indexing.install_index,
          indexing.install_mask_fill, im2col.install,
          linalg.install_solve_triangular, linalg.install_cholesky, linalg.install_cholesky_ex, linalg.install_cholesky_solve,
          linalg.install_solve, linalg.install_inv_det, eigh.install_eigh,
@@ -169,8 +171,9 @@ FIXES = (upsample.install_linear, upsample.install_linear_forward, upsample.inst
          assert_async.install_assert_async,
          wide.install_copy_checks, serialization.install)
 ATTENTION_HINT = ("Gaudi's fused attention kernel is not registered, so F.scaled_dot_product_attention with a mask "
-                  "runs op by op (about 5x slower, with a larger peak memory). If the model uses attention, export "
-                  "the setting for your bridge before Python starts: PT_HPU_USE_OVERRIDE_ATEN_SDPA=1 (1.21) or "
+                  "runs op by op (about 5x slower, with a larger peak memory). Before enabling fusion, check CPU parity "
+                  "for packed QKV views on Gaudi2 bridge 1.21.4. Settings before Python starts: "
+                  "PT_HPU_USE_OVERRIDE_ATEN_SDPA=1 (1.21) or "
                   "PT_HPU_USE_ATEN_SDPA=0 (1.22).")
 
 
@@ -207,18 +210,9 @@ def _attention_fused(device_type="hpu"):
 
 
 def _honor_gelu_approximation():
-    """Cache per-call GELU on Gaudi2. Return True if the bridge already fixed the formula to tanh."""
+    """Cache per-call GELU on Gaudi and Gaudi2. Return True if the bridge already fixed the formula to tanh."""
     flag = "PT_HPU_FORCE_TANH_FOR_GELU"
-    torch_version, _, bridge_build = torch.__version__.partition("+hpu_")
-    if flag in os.environ or torch_version != "2.6.0" or bridge_build.partition("-")[0] != "1.21.4":
-        return False
-    hpu = getattr(torch, "hpu", None)
-    if hpu is None or not hpu.is_available():
-        return False
-    from habana_frameworks.torch.utils import _experimental_C
-
-    # get_device_name calls _lazy_init(). This native query can read the generation before device acquisition.
-    if _experimental_C.get_device_type() != int(_experimental_C.synDeviceType.synDeviceGaudi2):
+    if flag in os.environ or gaudi_generation_1214() is None:
         return False
 
     from habana_frameworks.torch.internal import bridge_config

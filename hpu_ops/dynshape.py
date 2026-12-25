@@ -15,7 +15,7 @@
 import torch
 from torch._C import DispatchKey
 
-from ._dispatch import count, replace_py_kernels, static
+from ._dispatch import count, gaudi1_eager, register_kernels, replace_py_kernels, static
 
 aten = torch.ops.aten
 
@@ -83,6 +83,23 @@ def install_expand(device_type):
     """While tracing, resolve ``-1`` dims in symbolic ``aten.expand.default`` on ``device_type``. Returns an undo."""
     return replace_py_kernels(aten.expand.default, (DispatchKey.CompositeImplicitAutograd,),
                               lambda original: _expand_kernel(device_type, original))
+
+
+def _eager_pad(self, pad, value=0):
+    # On HL-205 a one-element left pad inserts two zeros and drops the last index.
+    if self.dtype == torch.int64 and self.dim() == 1 and len(pad) == 2 and static(*pad) and pad[0] > 0:
+        result = _pad_int64(self, pad, value)
+        if result is not None:
+            count("constant_pad_int64")
+            return result
+    return aten.constant_pad_nd.default._op_dk(DispatchKey.CompositeExplicitAutograd, self, pad, value)
+
+
+def install_eager_pad(device_type):
+    """Fill the missing HPU key only on the affected bridge."""
+    if not gaudi1_eager(device_type):
+        return lambda: None
+    return register_kernels(device_type, [(aten.constant_pad_nd.default, "{}", _eager_pad)])
 
 
 def install_pad_int64(device_type):

@@ -63,6 +63,30 @@ def forward_ad_level(*tensors):
         return -1
 
 
+def gaudi_generation_1214():
+    """Identify affected Gaudi generations without acquiring the device via get_device_name()."""
+    version, _, build = torch.__version__.partition("+hpu_")
+    if version != "2.6.0" or build.partition("-")[0] != "1.21.4":
+        return None
+    hpu = getattr(torch, "hpu", None)
+    if hpu is None or not hpu.is_available():
+        return None
+    from habana_frameworks.torch.utils import _experimental_C
+
+    device = _experimental_C.get_device_type()
+    generations = _experimental_C.synDeviceType
+    if device == int(generations.synDeviceGaudi):
+        return 1
+    if device == int(generations.synDeviceGaudi2):
+        return 2
+    return None
+
+
+def gaudi1_eager(device_type):
+    from . import tpc
+    return device_type == "hpu" and gaudi_generation_1214() == 1 and not tpc.lazy_mode()
+
+
 def count(name):
     """Record that the rewrite ``name`` ran (the Gaudi checks read the counts)."""
     _STATE["calls"][name] += 1
