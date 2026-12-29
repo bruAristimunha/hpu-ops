@@ -270,6 +270,17 @@ def test_forward_ad_level_detects_cpp_dual_level():
     assert _dispatch.forward_ad_level() == -1
 
 
+def test_forward_ad_level_no_make_dual_on_hot_path():
+    """When forward-mode AD is inactive, forward_ad_level must not dispatch aten::_make_dual."""
+    x = torch.eye(4, requires_grad=True)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        for _ in range(50):
+            assert _dispatch.forward_ad_level(x) == -1
+    names = {evt.key for evt in prof.key_averages()}
+    assert "aten::_make_dual" not in names
+    assert "aten::_unpack_dual" not in names
+
+
 def _assert_tree_close(got, want):
     if isinstance(want, tuple):
         assert isinstance(got, tuple) and len(got) == len(want)
